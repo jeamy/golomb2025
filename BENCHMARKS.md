@@ -215,3 +215,18 @@ That comparison also uncovered an older CUDA bug: for L <= 159 the leaf check
 ignored a last inner gap above 63.  Such rulers only exist from
 `L >= OGR(n-2) + 65` on (n=14: L >= 150), so searches at or near the optimal
 length were never affected, only counts at much longer lengths.  Fixed.
+
+## Optimality proofs (`-prove`, 2026-12-24)
+
+Every length from `OGR(n-1)+1` to the optimum minus one is excluded; the LUT
+entry of `n` is not used, the lengths for fewer marks are.  Seconds from
+`out/GOL_n*_prove.txt`, machine under load (load average 30-45).
+
+| n | excluded lengths | CPU (`-prove`) | CUDA (`-prove`) |
+|---|---|---:|---:|
+| 13 | 86..105 | 0.3 | 0.5 |
+| 14 | 107..126 | 1.3 | 1.1 |
+| 15 | 128..150 | 18.0 | 3.6 |
+| 16 | 152..176 | - | 27.3 |
+| 17 | 178..198 | - | 168.6 |
+| 18 | 200..215 | - | 285.4 |

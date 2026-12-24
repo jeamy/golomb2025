@@ -58,6 +58,13 @@ The default flags are `-Wall -O3 -march=native -flto -fopenmp`.  No additional l
 | `-mp`| Use multi-processing solver (static split, lowest priority). |
 | `-to`| Traditional optimized solver (endpoint-aware DFS). Implies `-b`; combine with `-mp` for parallel prefix search, and (since 2026-09-29) with `-af`/`-an`/`-e` for the SIMD 8-distance batch check (modest additional speedup, see `src/solver_traditional_opt.c`). |
 
+**Optimality proof**
+| Flag | Description |
+|------|-------------|
+| `-prove` | Prove the optimal length instead of only finding a ruler of the LUT length (n >= 3, uses the `-to -mp` solver on all cores). With `-f <file>` every excluded length is recorded in a text file and an interrupted proof continues there; the length in progress is searched again. |
+
+`-prove` excludes every length from `OGR(n-1)+1` upwards, one exhaustive search per length, until a ruler is found or the upper bound is reached. The upper bound is the shortest ruler from the Singer, Bose-Chowla and Ruzsa constructions (`src/construct.c`), computed in milliseconds; it is optimal for n = 10-12, 14 and 17-28. The LUT entry of `n` itself is not used, but the pruning relies on the known optimal lengths for fewer than `n` marks. The CUDA variant has the same mode: `./nvidia/golomb_nv <n> -prove [-f <file>]` (n >= 5).
+
 **Solver Types (heuristic, non-exact)**
 | Flag | Description |
 |------|-------------|
@@ -191,6 +198,8 @@ golomb-2025/
 │   ├── solver.c                  # branch-and-bound solver (bitset, OpenMP)
 │   ├── solver_traditional_opt.c  # endpoint-aware DFS (-to, and its -mp variant)
 │   ├── bits_dfs.h                # bit-parallel DFS template (any mask width)
+│   ├── construct.c               # algebraic constructions (upper bound for -prove)
+│   ├── prove.c                   # optimality proof driver (-prove, C and CUDA)
 │   ├── choose.c                  # loader for data/choose16.bin
 │   ├── solver_evolution.c        # iterated min-conflicts local search (-g)
 │   ├── solver_physics.c          # discrete simulated annealing (-p)
@@ -563,7 +572,8 @@ variables) is in [`nvidia/README.md`](nvidia/README.md).
 - Like the CPU `-b` mode, the program searches only `L` = LUT length;
   `optimal=yes` comes from the LUT.  `GOLOMB_TARGET_L=<L-1>` runs the
   exhaustive search one below.  It excludes exactly that length; proving
-  optimality needs every shorter length to be excluded as well.
+  optimality needs every shorter length to be excluded as well, which
+  `-prove` does.
 
 ### Files
 - `nvidia/golomb_nv.cu` – host code, frontier kernels, persistent DFS kernel, hybrid scheduler.

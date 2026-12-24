@@ -19,6 +19,7 @@
 extern "C" {
 #include "../include/golomb.h"
 #include "../include/choose.h"
+#include "../include/prove.h"
 }
 __constant__ const uint8_t *c_choose;
 const uint8_t *h_choose = nullptr;
@@ -977,6 +978,10 @@ static bool build_frontier(int n, int L, bool mirror, const std::vector<Cand> &c
             ok5 = cuda_check(cudaGetLastError(), "expand kernel launch") &&
                   cuda_check(cudaDeviceSynchronize(), "expand kernel execution") &&
                   cuda_check(cudaMemcpy(&count5, d_count5, sizeof(count5), cudaMemcpyDeviceToHost), "cudaMemcpy(count5 D2H)");
+            if (ok5 && count5 > cap5) {
+                fprintf(stderr, "[CUDA] depth-5 frontier overflow: %u > %llu\n", count5, cap5);
+                ok5 = false;
+            }
         }
         if (ok5) {
             frontier.resize(count5);
@@ -1508,16 +1513,36 @@ static bool prefix_lex_cmp(const FrontierPrefix &a, const FrontierPrefix &b)
     return a.w < b.w;
 }
 
+/* ---------------- Proof mode (-prove) ---------------- */
+static volatile int *g_prove_flag = nullptr; /* host-mapped found flag */
+
+/* prove_search_fn: exhaustive hybrid search at exactly length L. */
+static int prove_search(int n, int L, ruler_t *out)
+{
+    g_current_L = L;
+    /* both loops only bound the roots; the frontier applies the exact cuts */
+    const int T = L - (n - 3);
+    std::vector<Cand> cands;
+    for (int s = 1; s <= L / 2; ++s)
+        for (int t = s + 1; t <= T; ++t) cands.push_back({s, t, 0, 0});
+    if (cands.empty()) return -1;
+    std::vector<FrontierPrefix> frontier;
+    if (!build_frontier(n, L, true, cands, frontier)) return -1;
+    *g_prove_flag = 0;
+    return run_hybrid_prefix_search(n, L, frontier, true, g_prove_flag, out, false) ? 1 : 0;
+}
+
 /* ---------------- Main (CUDA-enhanced mp) ---------------- */
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <n> [-b] [-v] [-H] [-f <file>] [-fi <sec>] [-vt <min>] [-wu <N>] [-dh] [-dw <W>] [-ap]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <n> [-b] [-v] [-H] [-f <file>] [-fi <sec>] [-vt <min>] [-wu <N>] [-dh] [-dw <W>] [-ap]\n       %s <n> -prove [-f <file>] [-vt <min>]\n", argv[0], argv[0]);
         return 1;
     }
     int n = atoi(argv[1]);
     bool verbose = false;
     bool use_b = false;
+    bool prove = false;
     bool hints = false; // enable LUT hint order and fast-lane only with -H
     const char *cp_path = NULL;
     int cp_interval = 60;
@@ -1544,6 +1569,7 @@ int main(int argc, char **argv)
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "-v") == 0) verbose = true;
         else if (strcmp(argv[i], "-b") == 0) use_b = true;
+        else if (strcmp(argv[i], "-prove") == 0) prove = true;
         else if (strcmp(argv[i], "-H") == 0) hints = true;
         else if (strcmp(argv[i], "-f") == 0 && i + 1 < argc) { cp_path = argv[++i]; }
         else if (strcmp(argv[i], "-fi") == 0 && i + 1 < argc) { cp_interval = atoi(argv[++i]); if (cp_interval <= 0) cp_interval = 60; }
@@ -1562,11 +1588,15 @@ int main(int argc, char **argv)
     g_use_simd = (getenv("GOLOMB_NO_SIMD") == NULL);
 
     const ruler_t *ref = lut_lookup_by_marks(n);
-    if (!use_b || !ref) {
+    if (prove && (n < 5 || n > MAX_MARKS || hints)) {
+        fprintf(stderr, "-prove needs 5 <= n <= %d and cannot be combined with -H.\n", MAX_MARKS);
+        return 3;
+    }
+    if (!prove && (!use_b || !ref)) {
         fprintf(stderr, "This CUDA variant currently requires -b and a known LUT length for n=%d.\n", n);
         return 3;
     }
-    int target_length = ref->length;
+    int target_length = ref ? ref->length : n * (n - 1) / 2;
     {
         /* Testing aid: GOLOMB_TARGET_L=<L> searches another length, e.g.
          * L_opt-1 for a luck-free exhaustive throughput measurement. */
@@ -1622,7 +1652,7 @@ int main(int argc, char **argv)
     // Checkpoint bitset
     size_t words = (size_t)((total + 31) / 32); if (words == 0) words = 1;
     std::vector<uint32_t> done_words(words, 0);
-    if (cp_path && *cp_path) {
+    if (!prove && cp_path && *cp_path) {
         int hs = use_hint_order && ref ? ref->pos[1] : 0;
         int ht = use_hint_order && ref ? ref->pos[2] : 0;
         (void)cp_load_file(cp_path, n, target_length, total, hs, ht, use_hint_order, done_words.data(), words);
@@ -1686,6 +1716,29 @@ int main(int argc, char **argv)
         }
     }
 
+    ruler_t res_local{};
+    prove_info_t proof{};
+    if (prove) {
+        /* The normal single-length search below is skipped completely. */
+        bool ok = false;
+        if (!g_gpu_available || g_count_mode)
+            fprintf(stderr, "[PROVE] needs a CUDA device and no GOLOMB_COUNT (CPU-only: bin/golomb <n> -prove).\n");
+        else if (!bits_supported(n, MAX_LEN_BITSET))
+            fprintf(stderr, "[PROVE] n=%d is not supported by the bit-parallel kernel.\n", n);
+        else {
+            g_prove_flag = VF;
+            ok = prove_optimal(n, cp_path, prove_search, &res_local, &proof);
+        }
+        if (!ok) {
+            fprintf(stderr, "No proof for n=%d.\n", n);
+            return 1;
+        }
+        cp_path = NULL; /* was the progress file, not a root checkpoint */
+        target_length = res_local.length;
+        total = 0;      /* no roots left for the search stages below */
+        *VF = 1;
+    }
+
     /* The frontier is exact and device-generated.  Checkpoint files encode
      * root-candidate progress, so retain the older root filter for resumes. */
     std::vector<FrontierPrefix> frontier;
@@ -1720,7 +1773,6 @@ int main(int argc, char **argv)
         }
     }
 
-    ruler_t res_local{};
     /* -H guided fast-lane: split the LUT (s0,t0) prefix into depth-4..6
      * subprefixes and search them with the hybrid GPU+CPU engine.  This
      * replaces the former single-threaded fast-lane; the search remains
@@ -1989,6 +2041,10 @@ checkpoint_update:
             char opts[64] = "nv";
             char fsuffix[32] = "_nv";
             if (use_b) strncat(opts, " -b", sizeof(opts) - strlen(opts) - 1);
+            if (prove) {
+                strncat(opts, " -prove", sizeof(opts) - strlen(opts) - 1);
+                strncat(fsuffix, "_prove", sizeof(fsuffix) - strlen(fsuffix) - 1);
+            }
             if (hints) {
                 strncat(opts, " -H", sizeof(opts) - strlen(opts) - 1);
                 strncat(fsuffix, "_H", sizeof(fsuffix) - strlen(fsuffix) - 1);
@@ -2025,11 +2081,18 @@ checkpoint_update:
                 const int mm = (int)((elapsed - hh * 3600.0) / 60.0);
                 const double ss = elapsed - hh * 3600.0 - mm * 60.0;
                 fprintf(fp, "\nseconds=%.6f\ntime=%d:%02d:%06.3f\noptions=%s\n", elapsed, hh, mm, ss, opts);
-                if (ref) fprintf(fp, "optimal=yes\n");
+                if (ref) fprintf(fp, "optimal=%s\n", L == ref->length ? "yes" : "no");
+                if (prove)
+                    fprintf(fp, "proof=lengths %d..%d excluded (given the optimal lengths for fewer marks)\n", proof.first, proof.last);
                 fclose(fp);
             } else {
                 fprintf(stderr, "Could not write %s: %s\n", fname, strerror(errno));
             }
+        }
+        if (prove) {
+            fprintf(stderr, "[PROVE] Lengths %d..%d excluded, so %d is optimal%s.\n", proof.first, proof.last, L,
+                    proof.from_construction ? " (algebraic construction)" : "");
+            if (ref && ref->length != L) fprintf(stderr, "[PROVE] WARNING: the LUT lists length %d.\n", ref->length);
         }
         if (mapped_flag) cudaFreeHost(mapped_flag);
         return 0;

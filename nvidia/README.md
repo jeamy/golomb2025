@@ -18,6 +18,9 @@ make -C nvidia
 ./nvidia/golomb_nv 15 -b        # ~0.5 s on a GTX 1660 Ti
 ./nvidia/golomb_nv 15 -b -H     # ~0.25 s
 
+# Prove that the length is optimal, resumable
+./nvidia/golomb_nv 17 -prove -f proof17.txt     # ~3 min
+
 # Or build + run via the helper script (writes nvidia/GOL_n<n>_cuda.txt)
 ./nvidia/build_cuda_nv.sh 15 -b
 ```
@@ -241,8 +244,7 @@ Notes
   positions 1 and 2; the full LUT ruler is never emitted as a result.
 - `optimal=yes` means "L equals the LUT length": like the CPU `-b` mode,
   this program searches only that length.  `GOLOMB_TARGET_L=<L-1>` excludes
-  exactly the length L-1; a proof of optimality has to exclude every
-  shorter length too, one run per length.
+  exactly the length L-1; `-prove` excludes every shorter length.
 
 Environment variables
 - `GOLOMB_DEBUG=1`: per-chunk launch/done logs.
@@ -361,6 +363,11 @@ Direct binary usage:
 
 Key options
 - `-b` – start at best-known optimal length from LUT (never copies positions).
+- `-prove` – prove the optimal length (n >= 5, no `-b` needed): excludes every
+  length from `OGR(n-1)+1` up to the first ruler or up to the algebraically
+  constructed one.  Uses the LUT lengths for fewer than `n` marks, not the
+  entry of `n`.  With `-f <file>` an interrupted proof resumes at the first
+  length not yet excluded.  Any failed search aborts without a proof.
 - `-H` – guided fast-lane: search only the subtree under the LUT pair (m_1, m_2).
 - `-v` – verbose; diagnostics and heartbeats go to stderr (`[CUDA]`, `[VT]`).
 - `-f` / `-fi` – checkpoint path and flush interval.

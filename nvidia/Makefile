@@ -23,7 +23,7 @@ LDFLAGS := -lgomp -lpthread
 BIN_DIR := ./
 BIN := $(BIN_DIR)/golomb_nv
 
-OBJS_HOST := host_lut.o host_solver.o host_traditional.o host_choose.o
+OBJS_HOST := host_lut.o host_solver.o host_traditional.o host_choose.o host_construct.o host_prove.o
 OBJS_CUDA := golomb_nv.o
 
 all: $(BIN)
@@ -40,10 +40,16 @@ host_solver.o: ../src/solver.c ../include/golomb.h
 host_traditional.o: ../src/solver_traditional_opt.c ../src/bits_dfs.h ../include/golomb.h ../include/choose.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
+host_construct.o: ../src/construct.c ../include/prove.h ../include/golomb.h
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+host_prove.o: ../src/prove.c ../include/prove.h ../include/golomb.h
+	$(CC) $(CFLAGS) -c -o $@ $<
+
 host_choose.o: ../src/choose.c ../include/choose.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-%.o: %.cu golomb_bits.h ../include/golomb.h ../include/choose.h
+%.o: %.cu golomb_bits.h ../include/golomb.h ../include/choose.h ../include/prove.h
 	$(NVCC) $(NVFLAGS) -c -o $@ $<
 
 $(BIN): $(BIN_DIR) $(OBJS_HOST) $(OBJS_CUDA)

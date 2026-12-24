@@ -13,7 +13,9 @@ SOLVER_SRC := \
 	$(SRCDIR)/solver_physics.c \
 	$(SRCDIR)/solver_evolution.c \
 	$(SRCDIR)/solver_traditional_opt.c \
-	$(SRCDIR)/choose.c
+	$(SRCDIR)/choose.c \
+	$(SRCDIR)/construct.c \
+	$(SRCDIR)/prove.c
 
 TESTS := \
 	benchmark_algorithms_9_12 \
@@ -22,7 +24,8 @@ TESTS := \
 	benchmark_extended \
 	benchmark_n10_11 \
 	test_new_solvers \
-	test_endpoint_parallel
+	test_endpoint_parallel \
+	test_prove
 
 all: $(TESTS:%=$(BINDIR)/%)
 

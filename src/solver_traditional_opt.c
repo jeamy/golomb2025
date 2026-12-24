@@ -381,8 +381,13 @@ bool solve_golomb_traditional_opt_mt(int n, int target_length,
     const uint8_t *ch = choose_table();
     long long total = 0;
     endpoint_cand_t *cands = build_prefixes(n, target_length, ogr, &total);
-    if (!cands)
+    if (!cands) {
+        if (total > 0) { /* must not look like "no ruler exists" */
+            fprintf(stderr, "out of memory (%lld prefixes)\n", total);
+            exit(EXIT_FAILURE);
+        }
         return false;
+    }
 
     volatile int found = 0;
     ruler_t winner = {0};

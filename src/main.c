@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include <sys/wait.h>
 #include "bench.h"
+#include "prove.h"
 
 #include <stdio.h>
 #include <sys/stat.h>
@@ -57,6 +58,9 @@ static void print_help(const char *prog_name)
     printf("  -g                 Use evolutionary/genetic solver (Min-Conflicts). Implies -b.\n");
     printf("  -to                Use traditional optimized solver (endpoint-aware DFS). Implies -b.\n");
     printf("                      Combine with -mp for endpoint-aware prefix parallelism.\n");
+    printf("  -prove             Prove optimality: exclude every shorter length, then report the\n");
+    printf("                      shortest ruler. Uses the -to -mp solver, not the LUT entry of <n>.\n");
+    printf("                      -f <file> records excluded lengths and resumes the proof.\n");
     printf("  -b                 Use best-known ruler length as a starting point heuristic.\n");
     printf("  -e                 Enable SIMD (AVX2) optimizations where available.\n");
     printf("  -af                Use FASM assembler (unrolled scalar).\n");
@@ -125,6 +129,12 @@ static void *heartbeat_thread(void *arg)
     return NULL;
 }
 
+static int prove_search(int n, int L, ruler_t *out)
+{
+    g_current_L = L;
+    return solve_golomb_traditional_opt_mt(n, L, out, false) ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
     // Check for --help first
@@ -165,6 +175,7 @@ int main(int argc, char **argv)
     bool use_physics = false;
     bool use_evolutionary = false;
     bool use_trad_opt = false;
+    bool prove = false;
     bool use_simd = false;     /* -e flag (forces on); default decided later by HW */
     bool use_asm_fasm = false; /* -af flag: FASM unrolled scalar */
     bool use_asm_nasm = false; /* -an flag: NASM AVX2 gather */
@@ -228,6 +239,10 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "-to") == 0)
         {
             use_trad_opt = true;
+        }
+        else if (strcmp(argv[i], "-prove") == 0)
+        {
+            prove = true;
         }
         else if (strcmp(argv[i], "-vt") == 0)
         {
@@ -393,8 +408,19 @@ extern int test_any_dup8_avx2_nasm(const uint64_t *, const int *) __attribute__(
     if (vt_sec > 0.0)
         pthread_create(&hb_thread, NULL, heartbeat_thread, NULL);
 
+    prove_info_t proof = {0};
+    if (prove)
+    {
+        solved = prove_optimal(n, g_cp_path, prove_search, &result, &proof);
+        if (!solved)
+        {
+            fprintf(stderr, "No proof for n=%d.\n", n);
+            return EXIT_FAILURE;
+        }
+    }
+
     /* Pre-check: if LUT exists and -b is NOT used, try the LUT length once */
-    if (ref && !use_heuristic_start)
+    if (!solved && ref && !use_heuristic_start)
     {
         if (run_solver(solver_type, n, ref->length, &result, verbose))
             solved = true;
@@ -477,7 +503,12 @@ extern int test_any_dup8_avx2_nasm(const uint64_t *, const int *) __attribute__(
     char fsuffix[64] = "";
 
     // Solver type flags (mutually exclusive, reflects solver choice)
-    if (force_single_thread)
+    if (prove)
+    {
+        strcat(opts, "-prove ");
+        strcat(fsuffix, "_prove");
+    }
+    else if (force_single_thread)
     {
         strcat(opts, "-s ");
         strcat(fsuffix, "_s");
@@ -524,7 +555,7 @@ extern int test_any_dup8_avx2_nasm(const uint64_t *, const int *) __attribute__(
     }
 
     // Additive flags
-    if (use_heuristic_start)
+    if (use_heuristic_start && !prove)
     {
         strcat(opts, "-b ");
         strcat(fsuffix, "_b");
@@ -587,11 +618,20 @@ extern int test_any_dup8_avx2_nasm(const uint64_t *, const int *) __attribute__(
         fprintf(fp, "\nseconds=%.6f\ntime=%s\noptions=%s\n", elapsed, tbuf, optlen ? opts : "none");
         if (compared)
             fprintf(fp, "optimal=%s\n", optimal ? "yes" : "no");
+        if (prove)
+            fprintf(fp, "proof=lengths %d..%d excluded (given the optimal lengths for fewer marks)\n", proof.first, proof.last);
         fclose(fp);
     }
     else
     {
         perror("fopen");
+    }
+    if (prove)
+    {
+        printf("Proof: lengths %d..%d excluded, so %d is optimal%s.\n", proof.first, proof.last,
+               result.length, proof.from_construction ? " (algebraic construction)" : "");
+        if (!compared)
+            return EXIT_SUCCESS;
     }
     if (compared)
     {
