@@ -240,12 +240,20 @@ bool dfs(int depth, int n, int target_len, int *pos, uint64_t *dist_bs, bool ver
     }
     int last = pos[depth - 1];
 
-    /* Lower bound: even with minimum gaps of 1, can we still reach target_len? */
-    if (last + (n - depth) > target_len)
+    /* At depth == n - 1, the final mark MUST land at target_len. */
+    int start_next = (depth == n - 1) ? target_len : (last + 1);
+    if (start_next <= last)
         return false;
 
-    /* Upper bound for next mark: must leave room for (n-depth-1) more marks. */
-    int max_next = target_len - (n - depth - 1);
+    /* Upper bound for next mark: remaining (n-1-depth) gaps are distinct >= 1. */
+    int rem = n - 1 - depth;
+    int min_rem_span = rem * (rem + 1) / 2;
+    if (rem >= 1 && rem + 1 < n) {
+        const ruler_t *sub = lut_lookup_by_marks(rem + 1);
+        if (sub && sub->length > min_rem_span)
+            min_rem_span = sub->length;
+    }
+    int max_next = target_len - min_rem_span;
     if (depth == 1)
     {
         int limit = target_len / 2; /* Symmetry break: second mark <= L/2 */
@@ -254,10 +262,12 @@ bool dfs(int depth, int n, int target_len, int *pos, uint64_t *dist_bs, bool ver
         if (max_next > limit)
             max_next = limit;
     }
+    if (start_next > max_next)
+        return false;
 
     int dists[MAX_MARKS]; /* Pre-computed distances for current candidate */
 
-    for (int next = last + 1; next <= max_next; ++next)
+    for (int next = start_next; next <= max_next; ++next)
     {
         /* Quick scalar pre-check: the gap to the immediate predecessor
          * is the most likely duplicate (smallest new distance). */

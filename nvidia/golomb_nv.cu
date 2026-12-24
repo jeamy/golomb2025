@@ -198,73 +198,82 @@ static bool validate_ruler(const ruler_t *r)
 }
 
 /* Expand every endpoint-aware (s,t) root into depth-4 prefixes on the
- * device.  The CPU receives only valid prefixes and continues the exact
- * endpoint-aware DFS from depth 4. */
-__global__ void frontier_kernel(int n, int L, const Cand *cands, int64_t total,
+ * device using the bit-parallel state and exact OGR / mirror / sum_free bounds. */
+template <int K>
+__global__ void frontier_kernel(int n, int L, int mirror, const Cand *cands, int64_t total,
                                 FrontierPrefix *out, unsigned int *count,
+                                unsigned long long *cap5_out,
                                 unsigned int capacity)
 {
     const int64_t i = blockIdx.x * 1LL * blockDim.x + threadIdx.x;
     if (i >= total) return;
     const int s = cands[i].s;
     const int t = cands[i].t;
-    if (t - s == s) return;
+    if (s <= 0 || t <= s || t >= L || t - s == s) return;
 
-    /* Root feasibility: [t, L] holds n-2 marks of a Golomb ruler, so
-     * L - t >= OGR(n-2) (>= the triangular bound (n-3)(n-2)/2). */
-    if (L - t < c_ogr[n - 2]) return;
+    int need_t = c_ogr[n - 2];
+    if (mirror) {
+        const int nm = c_ogr[n - 3] + s + 1;
+        if (need_t < nm) need_t = nm;
+    }
+    if (L - t < need_t) return;
 
-    int base[6] = {L, s, t, t - s, L - s, L - t};
-    for (int a = 0; a < 6; ++a)
-        for (int b = 0; b < a; ++b)
-            if (base[a] == base[b]) return;
+    uint32_t D[K], LIST[K], MARKS[K], F[K];
+    GB_UNROLL for (int w = 0; w < K; ++w) { D[w] = 0u; LIST[w] = 0u; MARKS[w] = 0u; F[w] = 0u; }
+    gb_set(D, L);
+    MARKS[0] = 1u;
+    if ((L & 1) == 0) gb_set(F, L >> 1);
 
-    /* [u, L] holds n-3 marks: u <= L - OGR(n-3). */
-    int max_u = L - c_ogr[n - 3];
-    if (max_u >= L) max_u = L - 1;
-    for (int u = t + 1; u <= max_u; ++u) {
-        int du[4] = {u, u - s, u - t, L - u};
-        bool valid = true;
-        for (int a = 0; a < 4 && valid; ++a) {
-            for (int b = 0; b < a; ++b)
-                if (du[a] == du[b]) { valid = false; break; }
-            for (int b = 0; b < 6 && valid; ++b)
-                if (du[a] == base[b]) { valid = false; break; }
-        }
-        if (!valid) continue;
+    if (gb_test(F, s)) return;
+    gb_step(D, LIST, MARKS, F, L, s, s);
+    if (gb_test(F, t - s)) return;
+    gb_step(D, LIST, MARKS, F, L, t, t - s);
 
-        /* This is an ordering heuristic only: count legal depth-5 marks.
-         * It neither removes nor changes a prefix, so exact completeness is
-         * independent of the score.  A high continuation count gets the CPU
-         * DFS to promising subtrees before a large number of dead prefixes. */
+    int hi_u = L - c_ogr[n - 3] - t;
+    const int gz_t = gb_prev_free(F, L - (mirror ? s + 1 : 1) - t);
+    const int hi_um = gz_t - c_ogr[n - 4];
+    if (hi_um < hi_u) hi_u = hi_um;
+    int ng_u = (1 <= hi_u) ? gb_next_free(F, 1, hi_u) : -1;
+    if (ng_u >= 0 && n > 4) {
+        const int sf = gb_sum_free(D, n - 4, L - t - ng_u);
+        if (sf > L - t - ng_u) ng_u = -1;
+        else if (L - sf - t < hi_u) hi_u = L - sf - t;
+    }
+    while (ng_u >= 0) {
+        const int u = t + ng_u;
+        uint32_t Du[K], LISTu[K], MARKSu[K], Fu[K];
+        GB_UNROLL for (int w = 0; w < K; ++w) { Du[w] = D[w]; LISTu[w] = LIST[w]; MARKSu[w] = MARKS[w]; Fu[w] = F[w]; }
+        gb_step(Du, LISTu, MARKSu, Fu, L, u, ng_u);
+
         int score = 0;
-        const int max_v = L - c_ogr[n - 4]; /* must match expand_kernel */
-        for (int v = u + 1; v <= max_v; ++v) {
-            int dv[5] = {v, v - s, v - t, v - u, L - v};
-            bool v_valid = true;
-            for (int a = 0; a < 5 && v_valid; ++a) {
-                for (int b = 0; b < a; ++b)
-                    if (dv[a] == dv[b]) { v_valid = false; break; }
-                for (int b = 0; b < 6 && v_valid; ++b)
-                    if (dv[a] == base[b]) { v_valid = false; break; }
-                for (int b = 0; b < 4 && v_valid; ++b)
-                    if (dv[a] == du[b]) { v_valid = false; break; }
+        if (n >= 6) {
+            int hi_v = L - c_ogr[n - 4] - u;
+            const int gz_u = gb_prev_free(Fu, L - (mirror ? s + 1 : 1) - u);
+            const int hi_vm = gz_u - c_ogr[n - 5];
+            if (hi_vm < hi_v) hi_v = hi_vm;
+            int ng_v = (1 <= hi_v) ? gb_next_free(Fu, 1, hi_v) : -1;
+            if (ng_v >= 0) {
+                const int sfv = gb_sum_free(Du, n - 5, L - u - ng_v);
+                if (sfv > L - u - ng_v) ng_v = -1;
+                else if (L - sfv - u < hi_v) hi_v = L - sfv - u;
             }
-            if (v_valid) ++score;
+            if (ng_v >= 0) score = (int)gb_count_free1(Fu, hi_v);
+            if (score == 0) {
+                ng_u = (ng_u + 1 <= hi_u) ? gb_next_free(F, ng_u + 1, hi_u) : -1;
+                continue;
+            }
         }
         const unsigned int slot = atomicAdd(count, 1u);
+        if (cap5_out) atomicAdd(cap5_out, (unsigned long long)score);
         if (slot < capacity) out[slot] = FrontierPrefix{s, t, u, 0, 0, score};
+        ng_u = (ng_u + 1 <= hi_u) ? gb_next_free(F, ng_u + 1, hi_u) : -1;
     }
 }
 
 /* Second frontier pass: expand every valid depth-4 prefix into depth-5
- * prefixes.  A single depth-4 subtree is far too coarse as one GPU work
- * item (the heaviest can occupy a whole stream for minutes at n>=15);
- * after expansion each item covers ~1/20 of that work.  The host sizes
- * `out` to the sum of the depth-4 scores (each score counts exactly the
- * legal v continuations), so the atomic slot can never overflow.
- * score = legal-w continuation count: ordering heuristic only. */
-__global__ void expand_kernel(int n, int L,
+ * prefixes on the device using bit-parallel lookahead. */
+template <int K>
+__global__ void expand_kernel(int n, int L, int mirror,
                               const FrontierPrefix *__restrict__ in, long long in_count,
                               FrontierPrefix *__restrict__ out,
                               unsigned int *__restrict__ out_count,
@@ -273,42 +282,55 @@ __global__ void expand_kernel(int n, int L,
     const long long i = (long long)blockIdx.x * (long long)blockDim.x + threadIdx.x;
     if (i >= in_count) return;
     const FrontierPrefix p = in[i];
-    /* Distances already present: pairs among {0,s,t,u} and each-to-L. */
-    int known[15];
-    known[0] = L;       known[1] = p.s;       known[2] = p.t;
-    known[3] = p.t - p.s; known[4] = L - p.s; known[5] = L - p.t;
-    known[6] = p.u;     known[7] = p.u - p.s; known[8] = p.u - p.t;
-    known[9] = L - p.u;
-    const int max_v = L - c_ogr[n - 4]; /* must match frontier_kernel's score */
+    const int s = p.s, t = p.t, u = p.u;
+
+    uint32_t D[K], LIST[K], MARKS[K], F[K];
+    GB_UNROLL for (int w = 0; w < K; ++w) { D[w] = 0u; LIST[w] = 0u; MARKS[w] = 0u; F[w] = 0u; }
+    gb_set(D, L);
+    MARKS[0] = 1u;
+    if ((L & 1) == 0) gb_set(F, L >> 1);
+    gb_step(D, LIST, MARKS, F, L, s, s);
+    gb_step(D, LIST, MARKS, F, L, t, t - s);
+    gb_step(D, LIST, MARKS, F, L, u, u - t);
+
+    int hi_v = L - c_ogr[n - 4] - u;
+    const int gz_u = gb_prev_free(F, L - (mirror ? s + 1 : 1) - u);
+    const int hi_vm = gz_u - c_ogr[n - 5];
+    if (hi_vm < hi_v) hi_v = hi_v < hi_vm ? hi_v : hi_vm;
+    int ng_v = (1 <= hi_v) ? gb_next_free(F, 1, hi_v) : -1;
+    if (ng_v >= 0) {
+        const int sfv = gb_sum_free(D, n - 5, L - u - ng_v);
+        if (sfv > L - u - ng_v) ng_v = -1;
+        else if (L - sfv - u < hi_v) hi_v = L - sfv - u;
+    }
     const int rem_w = n - 6;
-    const int max_w = L - c_ogr[n - 5];
-    for (int v = p.u + 1; v <= max_v; ++v) {
-        const int dv[5] = {v, v - p.s, v - p.t, v - p.u, L - v};
-        bool ok = true;
-        for (int a = 0; a < 5 && ok; ++a) {
-            for (int b = 0; b < a; ++b)
-                if (dv[a] == dv[b]) { ok = false; break; }
-            for (int b = 0; b < 10 && ok; ++b)
-                if (dv[a] == known[b]) { ok = false; break; }
-        }
-        if (!ok) continue;
+    while (ng_v >= 0) {
+        const int v = u + ng_v;
         int score = 0;
         if (rem_w >= 1) {
-            for (int k = 0; k < 5; ++k) known[10 + k] = dv[k];
-            for (int w = v + 1; w <= max_w; ++w) {
-                const int dw[6] = {w, w - p.s, w - p.t, w - p.u, w - v, L - w};
-                bool ok2 = true;
-                for (int a = 0; a < 6 && ok2; ++a) {
-                    for (int b = 0; b < a; ++b)
-                        if (dw[a] == dw[b]) { ok2 = false; break; }
-                    for (int b = 0; b < 15 && ok2; ++b)
-                        if (dw[a] == known[b]) { ok2 = false; break; }
-                }
-                if (ok2) ++score;
+            uint32_t Dv[K], LISTv[K], MARKSv[K], Fv[K];
+            GB_UNROLL for (int w = 0; w < K; ++w) { Dv[w] = D[w]; LISTv[w] = LIST[w]; MARKSv[w] = MARKS[w]; Fv[w] = F[w]; }
+            gb_step(Dv, LISTv, MARKSv, Fv, L, v, ng_v);
+            const int hi_w_base = L - c_ogr[n - 5] - v;
+            int hi_w = hi_w_base;
+            const int gz_v = gb_prev_free(Fv, L - (mirror ? s + 1 : 1) - v);
+            const int hi_wm = gz_v - c_ogr[n - 6];
+            if (hi_wm < hi_w) hi_w = hi_wm;
+            int ng_w = (1 <= hi_w) ? gb_next_free(Fv, 1, hi_w) : -1;
+            if (ng_w >= 0) {
+                const int sfw = gb_sum_free(Dv, n - 6, L - v - ng_w);
+                if (sfw > L - v - ng_w) ng_w = -1;
+                else if (L - sfw - v < hi_w) hi_w = L - sfw - v;
             }
+            if (ng_w < 0 || !gb_has_free1(Fv, hi_w)) {
+                ng_v = (ng_v + 1 <= hi_v) ? gb_next_free(F, ng_v + 1, hi_v) : -1;
+                continue;
+            }
+            score = (int)gb_count_free1(Fv, hi_w_base);
         }
         const unsigned int slot = atomicAdd(out_count, 1u);
-        if (slot < capacity) out[slot] = FrontierPrefix{p.s, p.t, p.u, v, 0, score};
+        if (slot < capacity) out[slot] = FrontierPrefix{s, t, u, v, 0, score};
+        ng_v = (ng_v + 1 <= hi_v) ? gb_next_free(F, ng_v + 1, hi_v) : -1;
     }
 }
 
@@ -649,18 +671,10 @@ dfs_bits_kernel(int n, int L, const FrontierPrefix *__restrict__ list, long long
         const unsigned long long i = atomicAdd(next, 1ULL);
         if (i >= (unsigned long long)count) return;
         const FrontierPrefix p = list[i];
-        const int depth = prefix_depth(p);
-        int pos[MAX_MARKS];
-        pos[0] = 0; pos[1] = p.s; pos[2] = p.t; pos[3] = p.u;
-        if (p.v > 0) pos[4] = p.v;
-        if (p.w > 0) pos[5] = p.w;
-        /* launch_bits_dfs picks LV >= n-2-depth for every prefix */
-        const int r = gb_dfs_reg<K, LV>(n, L, depth, pos, c_ogr, mirror != 0, stop, nsol);
+        /* launch_bits_dfs picks LV >= n-3-depth for every prefix */
+        const int r = gb_dfs_reg<K, LV>(n, L, p.s, p.t, p.u, p.v, p.w, c_ogr, mirror != 0,
+                                        stop, result, winner, nsol);
         if (r == 1) {
-            if (atomicCAS(winner, 0, 1) == 0) {
-                for (int k = 0; k < n; ++k) result[k] = pos[k];
-                __threadfence_system();
-            }
             *stop = 1;
             *found_flag = 1;
             return;
@@ -676,50 +690,64 @@ static bool bits_supported(int n, int L)
     /* the kernel register stack holds up to 16 levels below a depth-4 prefix.
      * Word count K (bits_words(L)) must stay within what
      * launch_bits_dfs_lv's switch instantiates below (K <= 19, i.e.
-     * L <= 600, matching MAX_LEN_BITSET on the CPU side). Before
-     * 2026-10-02 this capped at L+1 <= 256 (K <= 8): n=20 (L=283) and
-     * every larger LUT entry silently fell back to the much slower
-     * per-thread launch_frontier_dfs kernel, a cliff-edge regression this
-     * fixes (see BENCHMARKS.md). */
-    return L <= 600 && n - 1 - 4 <= GB_MAX_LEVELS && n - 2 - 4 <= 16;
+     * L <= 600, matching MAX_LEN_BITSET on the CPU side). */
+    return L <= 600 && n - 1 - 4 <= GB_MAX_LEVELS && n - 3 - 4 <= 16;
 }
 
+static int g_sms = 0;       /* device SM count */
 static int g_bits_grid = 0; /* persistent grid size (blocks), set at startup */
 
+template <int K, int LV>
+static void launch_bits_dfs_klv(int n, int L, long long need, const FrontierPrefix *d_list, long long cnt,
+                                unsigned long long *d_next, int mirror, volatile int *d_stop,
+                                volatile int *flag, int *d_result, int *d_winner,
+                                unsigned long long *d_count, cudaStream_t stream)
+{
+    int blocks = g_bits_grid > 0 ? g_bits_grid : 24;
+    if (g_sms > 0) {
+        int per_sm = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, dfs_bits_kernel<K, LV>, 256, 0) == cudaSuccess && per_sm > 0) {
+            if (per_sm < 2) per_sm = 2; /* keep 2 waves per stream so stream tail-overlap fills SMs */
+            const char *env_g = getenv("GOLOMB_GRID_PER_SM");
+            if (env_g && *env_g && atoi(env_g) > 0 && atoi(env_g) < per_sm) per_sm = atoi(env_g);
+            blocks = g_sms * per_sm;
+        }
+    }
+    if (need < blocks) blocks = (int)need;
+    if (blocks < 1) blocks = 1;
+    dfs_bits_kernel<K, LV><<<blocks, 256, 0, stream>>>(n, L, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count);
+}
+
 template <int LV>
-static void launch_bits_dfs_lv(int n, int L, int blocks, const FrontierPrefix *d_list, long long cnt,
+static void launch_bits_dfs_lv(int n, int L, long long need, const FrontierPrefix *d_list, long long cnt,
                                unsigned long long *d_next, int mirror, volatile int *d_stop,
                                volatile int *flag, int *d_result, int *d_winner,
                                unsigned long long *d_count, cudaStream_t stream)
 {
-    /* K=2..19 covers L+1 <= 32*19 = 608, i.e. every L <= 600 that
-     * bits_supported() now allows (was capped at K<=8, L<=255, before
-     * 2026-10-02). golomb_bits.h's gb_dfs_reg<K,LV> is already fully
-     * generic in K; this switch is the only place that needed widening. */
     switch (bits_words(L)) {
-        case 1: case 2: dfs_bits_kernel<2, LV><<<blocks, 256, 0, stream>>>(n, L, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count); break;
-        case 3: dfs_bits_kernel<3, LV><<<blocks, 256, 0, stream>>>(n, L, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count); break;
-        case 4: dfs_bits_kernel<4, LV><<<blocks, 256, 0, stream>>>(n, L, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count); break;
-        case 5: dfs_bits_kernel<5, LV><<<blocks, 256, 0, stream>>>(n, L, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count); break;
-        case 6: dfs_bits_kernel<6, LV><<<blocks, 256, 0, stream>>>(n, L, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count); break;
-        case 7: dfs_bits_kernel<7, LV><<<blocks, 256, 0, stream>>>(n, L, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count); break;
-        case 8: dfs_bits_kernel<8, LV><<<blocks, 256, 0, stream>>>(n, L, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count); break;
-        case 9: dfs_bits_kernel<9, LV><<<blocks, 256, 0, stream>>>(n, L, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count); break;
-        case 10: dfs_bits_kernel<10, LV><<<blocks, 256, 0, stream>>>(n, L, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count); break;
-        case 11: dfs_bits_kernel<11, LV><<<blocks, 256, 0, stream>>>(n, L, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count); break;
-        case 12: dfs_bits_kernel<12, LV><<<blocks, 256, 0, stream>>>(n, L, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count); break;
-        case 13: dfs_bits_kernel<13, LV><<<blocks, 256, 0, stream>>>(n, L, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count); break;
-        case 14: dfs_bits_kernel<14, LV><<<blocks, 256, 0, stream>>>(n, L, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count); break;
-        case 15: dfs_bits_kernel<15, LV><<<blocks, 256, 0, stream>>>(n, L, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count); break;
-        case 16: dfs_bits_kernel<16, LV><<<blocks, 256, 0, stream>>>(n, L, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count); break;
-        case 17: dfs_bits_kernel<17, LV><<<blocks, 256, 0, stream>>>(n, L, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count); break;
-        case 18: dfs_bits_kernel<18, LV><<<blocks, 256, 0, stream>>>(n, L, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count); break;
-        default: dfs_bits_kernel<19, LV><<<blocks, 256, 0, stream>>>(n, L, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count); break;
+        case 1: case 2: launch_bits_dfs_klv<2, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
+        case 3: launch_bits_dfs_klv<3, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
+        case 4: launch_bits_dfs_klv<4, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
+        case 5: launch_bits_dfs_klv<5, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
+        case 6: launch_bits_dfs_klv<6, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
+        case 7: launch_bits_dfs_klv<7, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
+        case 8: launch_bits_dfs_klv<8, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
+        case 9: launch_bits_dfs_klv<9, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
+        case 10: launch_bits_dfs_klv<10, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
+        case 11: launch_bits_dfs_klv<11, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
+        case 12: launch_bits_dfs_klv<12, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
+        case 13: launch_bits_dfs_klv<13, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
+        case 14: launch_bits_dfs_klv<14, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
+        case 15: launch_bits_dfs_klv<15, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
+        case 16: launch_bits_dfs_klv<16, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
+        case 17: launch_bits_dfs_klv<17, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
+        case 18: launch_bits_dfs_klv<18, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
+        default: launch_bits_dfs_klv<19, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
     }
 }
 
 /* lv_need = deepest register stack any prefix of the list requires
- * (n-2-min_depth); the shallowest fitting instantiation is used. */
+ * (n-3-min_depth); the shallowest fitting instantiation is used. */
 static void launch_bits_dfs(int n, int L, int lv_need, const FrontierPrefix *d_list, long long cnt,
                             unsigned long long *d_next, int mirror, volatile int *d_stop,
                             volatile int *flag, int *d_result, int *d_winner,
@@ -727,11 +755,12 @@ static void launch_bits_dfs(int n, int L, int lv_need, const FrontierPrefix *d_l
 {
     const int threads = 256;
     long long need = (cnt + threads - 1) / threads;
-    int blocks = g_bits_grid > 0 ? g_bits_grid : 24;
-    if (need < blocks) blocks = (int)need;
-    if (lv_need <= 8) launch_bits_dfs_lv<8>(n, L, blocks, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream);
-    else if (lv_need <= 12) launch_bits_dfs_lv<12>(n, L, blocks, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream);
-    else launch_bits_dfs_lv<16>(n, L, blocks, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream);
+    if (lv_need <= 6) launch_bits_dfs_lv<6>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream);
+    else if (lv_need <= 7) launch_bits_dfs_lv<7>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream);
+    else if (lv_need <= 8) launch_bits_dfs_lv<8>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream);
+    else if (lv_need <= 11) launch_bits_dfs_lv<11>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream);
+    else if (lv_need <= 12) launch_bits_dfs_lv<12>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream);
+    else launch_bits_dfs_lv<16>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream);
 }
 
 static void init_bits_grid(void)
@@ -740,8 +769,9 @@ static void init_bits_grid(void)
      * between toolkit headers (13.x) and an older linked runtime (12.9). */
     int sms = 0;
     if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0) != cudaSuccess || sms < 1) return;
+    g_sms = sms;
     int per_sm = 0;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, dfs_bits_kernel<5, 8>, 256, 0) != cudaSuccess || per_sm < 1)
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, dfs_bits_kernel<5, 7>, 256, 0) != cudaSuccess || per_sm < 1)
         per_sm = 2;
     const char *env_g = getenv("GOLOMB_GRID_PER_SM");
     if (env_g && *env_g && atoi(env_g) > 0 && atoi(env_g) < per_sm) per_sm = atoi(env_g);
@@ -861,7 +891,7 @@ static bool cuda_check(cudaError_t status, const char *operation)
     return false;
 }
 
-static bool build_frontier(int n, int L, const std::vector<Cand> &cands,
+static bool build_frontier(int n, int L, bool mirror, const std::vector<Cand> &cands,
                            std::vector<FrontierPrefix> &frontier)
 {
     if (n < 5 || cands.empty()) return false;
@@ -870,20 +900,31 @@ static bool build_frontier(int n, int L, const std::vector<Cand> &cands,
     Cand *d_cands = nullptr;
     FrontierPrefix *d_frontier = nullptr;
     unsigned int *d_count = nullptr;
+    unsigned long long *d_cap5 = nullptr;
     bool success = cuda_check(cudaMalloc(&d_cands, cands.size() * sizeof(Cand)), "cudaMalloc(frontier candidates)");
     if (success) success = cuda_check(cudaMalloc(&d_frontier, capacity_size * sizeof(FrontierPrefix)), "cudaMalloc(frontier output)");
     if (success) success = cuda_check(cudaMalloc(&d_count, sizeof(unsigned int)), "cudaMalloc(frontier count)");
+    if (success) success = cuda_check(cudaMalloc(&d_cap5, sizeof(unsigned long long)), "cudaMalloc(frontier cap5)");
     if (success) success = cuda_check(cudaMemcpy(d_cands, cands.data(), cands.size() * sizeof(Cand), cudaMemcpyHostToDevice), "cudaMemcpy(frontier candidates H2D)");
     if (success) success = cuda_check(cudaMemset(d_count, 0, sizeof(unsigned int)), "cudaMemset(frontier count)");
+    if (success) success = cuda_check(cudaMemset(d_cap5, 0, sizeof(unsigned long long)), "cudaMemset(frontier cap5)");
     if (success) {
         const int threads = 256;
         const int blocks = (int)((cands.size() + threads - 1) / threads);
-        frontier_kernel<<<blocks, threads>>>(n, L, d_cands, (int64_t)cands.size(), d_frontier, d_count, (unsigned int)capacity_size);
+        const int kw = bits_words(L);
+        if (kw <= 5)
+            frontier_kernel<5><<<blocks, threads>>>(n, L, mirror ? 1 : 0, d_cands, (int64_t)cands.size(), d_frontier, d_count, d_cap5, (unsigned int)capacity_size);
+        else if (kw <= 8)
+            frontier_kernel<8><<<blocks, threads>>>(n, L, mirror ? 1 : 0, d_cands, (int64_t)cands.size(), d_frontier, d_count, d_cap5, (unsigned int)capacity_size);
+        else
+            frontier_kernel<19><<<blocks, threads>>>(n, L, mirror ? 1 : 0, d_cands, (int64_t)cands.size(), d_frontier, d_count, d_cap5, (unsigned int)capacity_size);
         success = cuda_check(cudaGetLastError(), "frontier kernel launch") &&
                   cuda_check(cudaDeviceSynchronize(), "frontier kernel execution");
     }
     unsigned int count = 0;
+    unsigned long long cap5 = 0;
     if (success) success = cuda_check(cudaMemcpy(&count, d_count, sizeof(count), cudaMemcpyDeviceToHost), "cudaMemcpy(frontier count D2H)");
+    if (success) success = cuda_check(cudaMemcpy(&cap5, d_cap5, sizeof(cap5), cudaMemcpyDeviceToHost), "cudaMemcpy(frontier cap5 D2H)");
     int d5_min = 14;
     {
         const char *env_d5 = getenv("GOLOMB_D5_MIN");
@@ -891,52 +932,57 @@ static bool build_frontier(int n, int L, const std::vector<Cand> &cands,
     }
     if (success && count <= capacity_size && count > 0 && n >= d5_min && n >= 7) {
         /* Pass 2: expand depth-4 prefixes to depth-5 on the device.  The
-         * score of each depth-4 prefix is exactly its legal-v count, so
-         * the host-side sum is the exact output capacity.  Depth-5 items
-         * are ~20x smaller subtrees, which keeps GPU chunk latency in the
-         * millisecond range instead of minutes.  On any failure the
-         * coarse depth-4 list is still valid, so it is the fallback. */
-        std::vector<FrontierPrefix> l4(count);
-        if (cuda_check(cudaMemcpy(l4.data(), d_frontier, count * sizeof(FrontierPrefix),
-                                  cudaMemcpyDeviceToHost), "cudaMemcpy(frontier d4 D2H)")) {
-            uint64_t cap5 = 0;
-            for (size_t i = 0; i < count; ++i) cap5 += (unsigned int)l4[i].score;
-            const uint64_t CAP5_MAX = 48ull * 1024 * 1024; /* ~1.1GB output cap */
-            bool expanded = false;
-            FrontierPrefix *d_out5 = nullptr;
-            unsigned int *d_count5 = nullptr;
-            bool ok5 = cap5 > 0 && cap5 <= CAP5_MAX;
-            if (ok5) ok5 = cuda_check(cudaMalloc(&d_out5, (size_t)cap5 * sizeof(FrontierPrefix)), "cudaMalloc(frontier depth-5)");
-            if (ok5) ok5 = cuda_check(cudaMalloc(&d_count5, sizeof(unsigned int)), "cudaMalloc(frontier count5)");
-            if (ok5) ok5 = cuda_check(cudaMemset(d_count5, 0, sizeof(unsigned int)), "cudaMemset(count5)");
-            unsigned int count5 = 0;
-            if (ok5) {
-                const int threads = 256;
-                const long long blocks = (count + threads - 1) / threads;
-                expand_kernel<<<(unsigned)blocks, threads>>>(n, L, d_frontier, count,
-                                                             d_out5, d_count5, (unsigned int)cap5);
-                ok5 = cuda_check(cudaGetLastError(), "expand kernel launch") &&
-                      cuda_check(cudaDeviceSynchronize(), "expand kernel execution") &&
-                      cuda_check(cudaMemcpy(&count5, d_count5, sizeof(count5), cudaMemcpyDeviceToHost), "cudaMemcpy(count5 D2H)");
-            }
-            if (ok5 && count5 > 0) {
-                frontier.resize(count5);
-                expanded = cuda_check(cudaMemcpy(frontier.data(), d_out5,
-                                                 count5 * sizeof(FrontierPrefix), cudaMemcpyDeviceToHost),
-                                      "cudaMemcpy(frontier d5 D2H)");
-            }
-            if (d_out5) cudaFree(d_out5);
-            if (d_count5) cudaFree(d_count5);
-            if (!expanded) frontier.assign(l4.begin(), l4.end());
-            else fprintf(stderr, "[CUDA] Expanded frontier to %u depth-5 prefixes.\n", count5);
+         * score of each depth-4 prefix is its legal-v count, summed into
+         * cap5 on the device.  Depth-5 items are ~20x smaller subtrees,
+         * which keeps GPU chunk latency in the millisecond range instead
+         * of minutes.  On any failure the coarse depth-4 list is the fallback. */
+        const uint64_t CAP5_MAX = 48ull * 1024 * 1024; /* ~1.1GB output cap */
+        bool expanded = false;
+        FrontierPrefix *d_out5 = nullptr;
+        unsigned int *d_count5 = nullptr;
+        bool ok5 = cap5 > 0 && cap5 <= CAP5_MAX;
+        if (ok5) ok5 = cuda_check(cudaMalloc(&d_out5, (size_t)cap5 * sizeof(FrontierPrefix)), "cudaMalloc(frontier depth-5)");
+        if (ok5) ok5 = cuda_check(cudaMalloc(&d_count5, sizeof(unsigned int)), "cudaMalloc(frontier count5)");
+        if (ok5) ok5 = cuda_check(cudaMemset(d_count5, 0, sizeof(unsigned int)), "cudaMemset(count5)");
+        unsigned int count5 = 0;
+        if (ok5) {
+            const int threads = 256;
+            const long long blocks = (count + threads - 1) / threads;
+            const int kw = bits_words(L);
+            if (kw <= 5)
+                expand_kernel<5><<<(unsigned)blocks, threads>>>(n, L, mirror ? 1 : 0, d_frontier, count,
+                                                                d_out5, d_count5, (unsigned int)cap5);
+            else if (kw <= 8)
+                expand_kernel<8><<<(unsigned)blocks, threads>>>(n, L, mirror ? 1 : 0, d_frontier, count,
+                                                                d_out5, d_count5, (unsigned int)cap5);
+            else
+                expand_kernel<19><<<(unsigned)blocks, threads>>>(n, L, mirror ? 1 : 0, d_frontier, count,
+                                                                 d_out5, d_count5, (unsigned int)cap5);
+            ok5 = cuda_check(cudaGetLastError(), "expand kernel launch") &&
+                  cuda_check(cudaDeviceSynchronize(), "expand kernel execution") &&
+                  cuda_check(cudaMemcpy(&count5, d_count5, sizeof(count5), cudaMemcpyDeviceToHost), "cudaMemcpy(count5 D2H)");
         }
-        if (frontier.empty()) success = false;
-        else success = true;
+        if (ok5) {
+            frontier.resize(count5);
+            expanded = count5 == 0 || cuda_check(cudaMemcpy(frontier.data(), d_out5,
+                                                            count5 * sizeof(FrontierPrefix), cudaMemcpyDeviceToHost),
+                                                 "cudaMemcpy(frontier d5 D2H)");
+        }
+        if (d_out5) cudaFree(d_out5);
+        if (d_count5) cudaFree(d_count5);
+        if (!expanded) {
+            frontier.resize(count);
+            success = cuda_check(cudaMemcpy(frontier.data(), d_frontier,
+                                            count * sizeof(FrontierPrefix), cudaMemcpyDeviceToHost),
+                                 "cudaMemcpy(frontier d4 fallback D2H)");
+        } else {
+            fprintf(stderr, "[CUDA] Expanded frontier to %u depth-5 prefixes.\n", count5);
+        }
     } else if (success && count <= capacity_size) {
         frontier.resize(count);
         success = count == 0 || cuda_check(cudaMemcpy(frontier.data(), d_frontier,
                                                        count * sizeof(FrontierPrefix), cudaMemcpyDeviceToHost),
-                                             "cudaMemcpy(frontier D2H");
+                                             "cudaMemcpy(frontier D2H)");
     } else if (success) {
         fprintf(stderr, "[CUDA] frontier overflow: %u > %zu\n", count, capacity_size);
         success = false;
@@ -950,8 +996,18 @@ static bool build_frontier(int n, int L, const std::vector<Cand> &cands,
             if (a.u != b.u) return a.u < b.u;
             return a.v < b.v;
         });
+        if (getenv("GOLOMB_DEBUG") != NULL) {
+            for (size_t idx = 0; idx < frontier.size(); ++idx) {
+                const auto &p = frontier[idx];
+                if (p.s == 1 && p.t == 6 && p.u == 25 && p.v == 32) {
+                    fprintf(stderr, "[CUDA] Debug: (1,6,25,32) at index %zu / %zu (score=%d)\n",
+                            idx, frontier.size(), p.score);
+                    break;
+                }
+            }
+        }
     }
-    cudaFree(d_cands); cudaFree(d_frontier); cudaFree(d_count);
+    cudaFree(d_cands); cudaFree(d_frontier); cudaFree(d_count); cudaFree(d_cap5);
     if (!success) frontier.clear();
     return success;
 }
@@ -1195,7 +1251,7 @@ static void *gpu_dfs_worker(void *arg)
             break;
         }
         slot_base[idx] = base; slot_cnt[idx] = cnt;
-        if (g_chunk_debug) {
+        if (getenv("GOLOMB_DEBUG") != NULL) {
             struct timespec ts_c; clock_gettime(CLOCK_MONOTONIC, &ts_c);
             const double t0 = (ts_c.tv_sec - ts_w0.tv_sec) + (ts_c.tv_nsec - ts_w0.tv_nsec) / 1e9;
             fprintf(stderr, "[CUDA] chunk [%lld, %lld) launched at t=%.2fs\n", base, base + cnt, t0);
@@ -1290,7 +1346,7 @@ static bool run_hybrid_prefix_search(int n, int L, const std::vector<FrontierPre
             const int dp = prefix_depth(p);
             if (dp < min_depth) min_depth = dp;
         }
-        job.lv_need = n - 2 - min_depth;
+        job.lv_need = std::max(1, n - 3 - min_depth);
     }
     job.list = list.data();
     job.queue = &q;
@@ -1395,9 +1451,8 @@ static bool build_guided_prefixes(int n, int L, int s0, int t0,
             if (!ok) continue; /* defensive: generator proved validity */
             const int last = it.m[it.depth - 1];
             /* After placing c, (n-1-depth) marks remain (including L):
-             * their gaps are distinct => c <= L - (n-1-depth)(n-depth)/2. */
-            const int rem = n - 1 - depth;
-            const int max_c = L - rem * (rem + 1) / 2;
+             * their span is at least OGR(n - depth). */
+            const int max_c = L - h_ogr[n - depth];
             for (int c = last + 1; c <= max_c; ++c) {
                 const int d_end = L - c;
                 if (test_bit64(bs, d_end)) continue;
@@ -1611,7 +1666,7 @@ int main(int argc, char **argv)
     std::vector<FrontierPrefix> frontier;
     bool frontier_ready = false;
     if (!use_hint_order && n >= 5 && device_count > 0 && total > 0 && !(cp_path && *cp_path)) {
-        frontier_ready = build_frontier(n, target_length, cands, frontier);
+        frontier_ready = build_frontier(n, target_length, use_mirror, cands, frontier);
         if (frontier_ready)
             fprintf(stderr, "[CUDA] Frontier ready: %zu endpoint-aware prefixes.\n", frontier.size());
         else
