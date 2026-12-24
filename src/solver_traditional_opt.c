@@ -40,6 +40,7 @@
  * ========================================================================== */
 
 #include "golomb.h"
+#include "choose.h"
 #include <string.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -96,211 +97,71 @@ static void init_ogr_bounds_to(int n, int *ogr)
     }
 }
 
-#if defined(__SIZEOF_INT128__)
-typedef unsigned __int128 u128_to;
-
-static inline int u128_ctz_to(u128_to m)
+/* Lower bound on the length of a segment holding m marks when the small
+ * distances in `mask` are already used (choose table, see choose.h).  Only
+ * segments with fewer marks than the ruler itself are looked up. */
+static inline int seg_bound(const uint8_t *ch, const int *ogr, int n, int m, unsigned mask)
 {
-    uint64_t lo = (uint64_t)m;
-    return lo ? __builtin_ctzll(lo) : (64 + __builtin_ctzll((uint64_t)(m >> 64)));
-}
-
-static inline int u128_msb_to(u128_to m)
-{
-    uint64_t hi = (uint64_t)(m >> 64);
-    return hi ? (127 - __builtin_clzll(hi)) : (63 - __builtin_clzll((uint64_t)m));
-}
-
-static inline int u128_next_free_to(u128_to F, int lo, int hi)
-{
-    if (lo > hi) return -1;
-    u128_to mask = (~(u128_to)0 << lo) & (~(u128_to)0 >> (127 - hi));
-    u128_to m = (~F) & mask;
-    return m ? u128_ctz_to(m) : -1;
-}
-
-static inline int u128_prev_free_to(u128_to F, int hi)
-{
-    if (hi < 1) return -1;
-    u128_to mask = (~(u128_to)1) & (~(u128_to)0 >> (127 - hi));
-    u128_to m = (~F) & mask;
-    return m ? u128_msb_to(m) : -1;
-}
-
-static inline int u128_sum_free_to(u128_to D, int k, int cap)
-{
-    if (k <= 0) return 0;
-    int sum = 0;
-    uint64_t m0 = ~(uint64_t)D & ~1ULL;
-    while (m0) {
-        int d0 = __builtin_ctzll(m0);
-        sum += d0;
-        --k;
-        if (sum + k * d0 + ((k * (k + 1)) >> 1) > cap) return cap + 1;
-        if (k == 0) return sum;
-        m0 &= m0 - 1ULL;
+    int v = ogr[m];
+    if (m >= 2 && m <= CHOOSE_MAX_M && m < n) {
+        const int c = ch[((size_t)m << CHOOSE_BITS) | mask];
+        if (c > v) v = c;
     }
-    if (sum + k * 64 + ((k * (k - 1)) >> 1) > cap) return cap + 1;
-    uint64_t m1 = ~(uint64_t)(D >> 64);
-    while (m1) {
-        int d0 = 64 + __builtin_ctzll(m1);
-        sum += d0;
-        --k;
-        if (sum + k * d0 + ((k * (k + 1)) >> 1) > cap) return cap + 1;
-        if (k == 0) return sum;
-        m1 &= m1 - 1ULL;
-    }
-    return cap + 1;
+    return v;
 }
 
-static inline void u128_step_to(u128_to *D, u128_to *LIST, u128_to *MARKS, u128_to *F,
-                                int L, int y, int ng)
+/* Mirror symmetry via the middle mark: largest gap allowed for mark index d
+ * placed after x.  With h = (n-1)/2, no mark can sit exactly at L/2 (the
+ * distance L/2 would occur twice), so one of the two mirror images has
+ *   n odd:   pos[h] <= (L-1)/2
+ *   n even:  pos[h] + pos[h+1] < L, hence also pos[h] <= (L-1)/2
+ * (equality in the sum would again repeat a distance).  Marks before h leave
+ * room for the marks up to h.  This cuts at the first levels, unlike the
+ * former "first gap < last gap" rule. */
+static inline int mid_gap_limit(int n, int L, int d, int x, const int *ogr)
 {
-    const u128_to one = 1;
-    const int e = L - y;
-    const int sh = L - 2 * y;
-    *LIST = (*LIST | one) << ng;
-    *D |= *LIST | (one << e);
-    u128_to E = (sh >= 0) ? (*MARKS << sh) : (*MARKS >> (-sh));
-    *MARKS |= one << y;
-    *F = (*F >> ng) | *D | E | ((e & 1) == 0 ? (one << (e >> 1)) : 0);
+    const int h = (n - 1) / 2;
+    if (d <= h) return (L - 1) / 2 - ogr[h - d + 1] - x;
+    if (!(n & 1) && d == h + 1) return L - 1 - 2 * x;
+    return L;
 }
 
-/* Native 128-bit bit-parallel endpoint-aware DFS for L <= 127. */
-static bool dfs_bits128_to(int depth, int n, int L, int *pos, const int *ogr,
-                           bool mirror, volatile int *found_flag)
+#define BW 2
+#include "bits_dfs.h"
+#define BW 3
+#include "bits_dfs.h"
+#define BW 4
+#include "bits_dfs.h"
+#define BW 5
+#include "bits_dfs.h"
+#define BW 6
+#include "bits_dfs.h"
+#define BW 10
+#include "bits_dfs.h"
+
+/* Bit-parallel DFS with the narrowest masks that hold L (L <= 639). */
+static bool dfs_bits(int depth, int n, int L, int *pos, const int *ogr, const uint8_t *ch,
+                     bool mirror, volatile int *found_flag, long long *count)
 {
-    if (depth < 1 || depth > n - 1 || L > 127) return false;
-    const u128_to one = 1;
-    u128_to D = one << L;
-    u128_to LIST = 0;
-    u128_to MARKS = one;
-    u128_to F = ((L & 1) == 0) ? (one << (L >> 1)) : 0;
-
-    int x = 0;
-    for (int a = 1; a < depth; ++a) {
-        const int y = pos[a];
-        const int ng = y - x;
-        if (ng <= 0 || y >= L || ((F >> ng) & 1)) return false;
-        u128_step_to(&D, &LIST, &MARKS, &F, L, y, ng);
-        x = y;
-    }
-
-    if (depth == n - 1) {
-        if (mirror && n >= 3 && !(pos[1] < L - pos[n - 2])) return false;
-        pos[n - 1] = L;
-        return true;
-    }
-
-    if (depth == n - 2) {
-        int hi_z = L - (mirror ? pos[1] + 1 : 1) - x;
-        int ng2 = u128_next_free_to(F, 1, hi_z);
-        if (ng2 < 0) return false;
-        pos[n - 2] = x + ng2;
-        pos[n - 1] = L;
-        return true;
-    }
-
-    u128_to Fst[MAX_MARKS];
-    int hi_st[MAX_MARKS];
-    int gz_st[MAX_MARKS];
-    int d = depth;
-    int g = 0;
-    int hi = 0;
-    int gz = 0;
-    unsigned int steps = 0;
-
-    for (;;) {
-        if (found_flag && ((++steps & 1023u) == 0u) && *found_flag) return false;
-        const int lo = g + 1;
-        int ng;
-        if (g == 0) {
-            hi = L - ogr[n - d] - x;
-            if (d == 1) {
-                int sym = (L - 1 - ogr[n - 2]) / 2;
-                if (sym < hi) hi = sym;
-            } else {
-                int hi_z = L - (mirror ? pos[1] + 1 : 1) - x;
-                gz = u128_prev_free_to(F, hi_z);
-                int hi_m = gz - ogr[n - 1 - d];
-                if (hi_m < hi) hi = hi_m;
-            }
-            ng = (lo <= hi) ? u128_next_free_to(F, lo, hi) : -1;
-            if (ng >= 0) {
-                int sf = u128_sum_free_to(D, n - 1 - d, L - x - ng);
-                if (sf > L - x - ng) ng = -1;
-                else if (L - sf - x < hi) hi = L - sf - x;
-            }
-        } else {
-            ng = (lo <= hi) ? u128_next_free_to(F, lo, hi) : -1;
-        }
-
-        if (ng >= 0 && d == n - 3) {
-            do {
-                const int y = x + ng;
-                const int e = L - y;
-                const int hi_leaf = gz - ng;
-                const int sh = L - 2 * y;
-                if (hi_leaf <= 63) {
-                    uint64_t Fl0 = (uint64_t)(F >> ng) | (uint64_t)D;
-                    if (ng < 64) Fl0 |= ((uint64_t)LIST | 1ULL) << ng;
-                    if (sh >= 0) {
-                        if (sh < 64) Fl0 |= (uint64_t)MARKS << sh;
-                    } else {
-                        Fl0 |= (uint64_t)(MARKS >> (-sh));
-                    }
-                    if ((e & 1) == 0 && (e >> 1) < 64) Fl0 |= 1ULL << (e >> 1);
-                    uint64_t m_leaf = (~Fl0 & ~1ULL) & (~0ULL >> (63 - hi_leaf));
-                    if (m_leaf) {
-                        pos[n - 3] = y;
-                        pos[n - 2] = y + __builtin_ctzll(m_leaf);
-                        pos[n - 1] = L;
-                        return true;
-                    }
-                } else {
-                    u128_to L_sh = (LIST | one) << ng;
-                    u128_to E = (sh >= 0) ? (MARKS << sh) : (MARKS >> (-sh));
-                    u128_to Fl = (F >> ng) | D | L_sh | E | ((e & 1) == 0 ? (one << (e >> 1)) : 0);
-                    int ng2 = u128_next_free_to(Fl, 1, hi_leaf);
-                    if (ng2 >= 0) {
-                        pos[n - 3] = y;
-                        pos[n - 2] = y + ng2;
-                        pos[n - 1] = L;
-                        return true;
-                    }
-                }
-                ng = (ng + 1 <= hi) ? u128_next_free_to(F, ng + 1, hi) : -1;
-            } while (ng >= 0);
-        }
-
-        if (ng >= 0) {
-            const int y = x + ng;
-            Fst[d] = F;
-            hi_st[d] = hi;
-            gz_st[d] = gz;
-            pos[d] = y;
-            u128_step_to(&D, &LIST, &MARKS, &F, L, y, ng);
-            x = y;
-            ++d;
-            g = 0;
-        } else {
-            if (d == depth) return false;
-            --d;
-            const int y = x;
-            const int gg = y - pos[d - 1];
-            F = Fst[d];
-            hi = hi_st[d];
-            gz = gz_st[d];
-            D &= ~LIST;
-            D &= ~(one << (L - y));
-            MARKS &= ~(one << y);
-            LIST = (LIST >> gg) & ~one;
-            x = y - gg;
-            g = gg;
-        }
+    switch (L >> 6) {
+        case 0: case 1: return dfs_bits_w2(depth, n, L, pos, ogr, ch, mirror, found_flag, count);
+        case 2: return dfs_bits_w3(depth, n, L, pos, ogr, ch, mirror, found_flag, count);
+        case 3: return dfs_bits_w4(depth, n, L, pos, ogr, ch, mirror, found_flag, count);
+        case 4: return dfs_bits_w5(depth, n, L, pos, ogr, ch, mirror, found_flag, count);
+        case 5: return dfs_bits_w6(depth, n, L, pos, ogr, ch, mirror, found_flag, count);
+        default: return dfs_bits_w10(depth, n, L, pos, ogr, ch, mirror, found_flag, count);
     }
 }
-#endif /* __SIZEOF_INT128__ */
+
+/* Of the two mirror images, report the one whose first gap is smaller. */
+static void set_result(ruler_t *out, const int *pos, int n, int L)
+{
+    const bool flip = n > 2 && pos[1] > L - pos[n - 2];
+    out->marks = n;
+    out->length = L;
+    for (int i = 0; i < n; ++i)
+        out->pos[i] = flip ? L - pos[n - 1 - i] : pos[i];
+}
 
 /* ---------------------------------------------------------------------------
  * dfs_endpoint -- Recursive DFS that places inner marks (indices 1..n-2).
@@ -427,20 +288,16 @@ bool solve_golomb_traditional_opt(int n, int target_length, ruler_t *out, bool v
 
     int pos[MAX_MARKS] = {0};
 
-#if defined(__SIZEOF_INT128__)
-    if (target_length <= 127 && n >= 4 && !verbose) {
+    if (n >= 4 && !verbose) {
         int ogr[MAX_MARKS];
         init_ogr_bounds_to(n, ogr);
         pos[0] = 0;
         pos[n - 1] = target_length;
-        if (!dfs_bits128_to(1, n, target_length, pos, ogr, true, NULL))
+        if (!dfs_bits(1, n, target_length, pos, ogr, choose_table(), true, NULL, NULL))
             return false;
-        out->marks = n;
-        out->length = pos[n - 1];
-        memcpy(out->pos, pos, n * sizeof(int));
+        set_result(out, pos, n, target_length);
         return true;
     }
-#endif
 
     uint64_t dist_bs[BS_WORDS] = {0};
 
@@ -461,6 +318,50 @@ bool solve_golomb_traditional_opt(int n, int target_length, ruler_t *out, bool v
     return true;
 }
 
+typedef struct { int s, t; } endpoint_cand_t;
+
+/* All (second, third) prefixes allowed by the OGR and middle-mark bounds. */
+static endpoint_cand_t *build_prefixes(int n, int L, const int *ogr, long long *total)
+{
+    endpoint_cand_t *cands = NULL;
+    for (int pass = 0; pass < 2; ++pass) {
+        long long k = 0;
+        for (int s = 1; s < L; ++s) {
+            if (s > mid_gap_limit(n, L, 1, 0, ogr) || L - s < ogr[n - 1]) break;
+            for (int t = s + 1; t < L; ++t) {
+                if (t - s > mid_gap_limit(n, L, 2, s, ogr) || L - t < ogr[n - 2]) break;
+                if (cands) cands[k] = (endpoint_cand_t){s, t};
+                ++k;
+            }
+        }
+        *total = k;
+        if (k == 0) return NULL;
+        if (!cands && !(cands = (endpoint_cand_t *)malloc((size_t)k * sizeof(*cands)))) return NULL;
+    }
+    return cands;
+}
+
+long long count_golomb_traditional_opt(int n, int target_length)
+{
+    if (n < 5 || n > MAX_MARKS || target_length < 1 || target_length > MAX_LEN_BITSET)
+        return -1;
+    int ogr[MAX_MARKS];
+    init_ogr_bounds_to(n, ogr);
+    const uint8_t *ch = choose_table();
+    long long total = 0, sum = 0;
+    endpoint_cand_t *cands = build_prefixes(n, target_length, ogr, &total);
+    if (!cands) return total ? -1 : 0;
+#pragma omp parallel for schedule(dynamic, 1) reduction(+:sum)
+    for (long long i = 0; i < total; ++i) {
+        int pos[MAX_MARKS] = {0, cands[i].s, cands[i].t};
+        long long c = 0;
+        dfs_bits(3, n, target_length, pos, ogr, ch, true, NULL, &c);
+        sum += c;
+    }
+    free(cands);
+    return sum;
+}
+
 /* The CPU reference for a CUDA frontier: L is fixed before any interior mark
  * is placed, then independent valid (s,t) prefixes are searched in parallel.
  * No LUT lookup occurs here; callers provide only a candidate length. */
@@ -475,47 +376,18 @@ bool solve_golomb_traditional_opt_mt(int n, int target_length,
 #ifndef _OPENMP
     return solve_golomb_traditional_opt(n, target_length, out, verbose);
 #else
-    typedef struct { int s, t; } endpoint_cand_t;
-
     int ogr[MAX_MARKS];
     init_ogr_bounds_to(n, ogr);
-
-    const int T = target_length - ogr[n - 2];
-    int second_max = (target_length - 1 - ogr[n - 2]) / 2;
-    if (second_max > T - 1) second_max = T - 1;
-    if (second_max < 1)
-        return false;
-
+    const uint8_t *ch = choose_table();
     long long total = 0;
-    for (int s = 1; s <= second_max; ++s) {
-        int need_t = ogr[n - 2];
-        int nm = ogr[n - 3] + s + 1;
-        if (need_t < nm) need_t = nm;
-        int max_t = target_length - need_t;
-        const int cnt = max_t - s;
-        if (cnt > 0) total += cnt;
-    }
-    if (total <= 0)
-        return false;
-
-    endpoint_cand_t *cands = (endpoint_cand_t *)malloc((size_t)total * sizeof(*cands));
+    endpoint_cand_t *cands = build_prefixes(n, target_length, ogr, &total);
     if (!cands)
         return false;
-
-    long long k = 0;
-    for (int s = 1; s <= second_max; ++s) {
-        int need_t = ogr[n - 2];
-        int nm = ogr[n - 3] + s + 1;
-        if (need_t < nm) need_t = nm;
-        int max_t = target_length - need_t;
-        for (int t = s + 1; t <= max_t; ++t)
-            cands[k++] = (endpoint_cand_t){s, t};
-    }
 
     volatile int found = 0;
     ruler_t winner = {0};
 
-#pragma omp parallel for schedule(dynamic, 4)
+#pragma omp parallel for schedule(dynamic, 1)
     for (long long i = 0; i < total; ++i) {
         int already_found;
 #pragma omp atomic read
@@ -535,21 +407,16 @@ bool solve_golomb_traditional_opt_mt(int n, int target_length,
         pos[2] = t;
         pos[n - 1] = target_length;
 
-#if defined(__SIZEOF_INT128__)
-        if (target_length <= 127 && !verbose) {
-            if (dfs_bits128_to(3, n, target_length, pos, ogr, true, &found)) {
+        if (!verbose) {
+            if (dfs_bits(3, n, target_length, pos, ogr, ch, true, &found, NULL)) {
                 int old_found;
 #pragma omp atomic capture
                 { old_found = found; found = 1; }
-                if (old_found == 0) {
-                    winner.marks = n;
-                    winner.length = target_length;
-                    memcpy(winner.pos, pos, n * sizeof(int));
-                }
+                if (old_found == 0)
+                    set_result(&winner, pos, n, target_length);
             }
             continue;
         }
-#endif
 
         uint64_t dist_bs[BS_WORDS] = {0};
         const int initial[] = {target_length, s, t, t - s,

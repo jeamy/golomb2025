@@ -190,6 +190,8 @@ golomb-2025/
 │   ├── lut.c                     # built-in optimal rulers table & helpers
 │   ├── solver.c                  # branch-and-bound solver (bitset, OpenMP)
 │   ├── solver_traditional_opt.c  # endpoint-aware DFS (-to, and its -mp variant)
+│   ├── bits_dfs.h                # bit-parallel DFS template (any mask width)
+│   ├── choose.c                  # loader for data/choose16.bin
 │   ├── solver_evolution.c        # iterated min-conflicts local search (-g)
 │   ├── solver_physics.c          # discrete simulated annealing (-p)
 │   ├── solver_creative.c         # hybrid work-stealing solver (-c)
@@ -199,6 +201,8 @@ golomb-2025/
 │   ├── asm/                      # FASM/NASM distance-check hot spots (-af/-an)
 │   └── main.c                    # CLI / program entry
 ├── test/             # standalone benchmark/test programs (not the `-t` suite)
+├── data/             # choose16.bin (lower-bound table, see `-to`)
+├── tools/            # gen_choose.c (generates data/choose16.bin)
 ├── script/           # checkpoint inspection tools (script/cpod, script/cppy)
 ├── go/               # Go port (see go/README.md)
 ├── rust/             # Rust port (see rust/README.md)
@@ -214,7 +218,7 @@ The solver uses recursive backtracking with pruning:
 1. Always add marks in ascending order.
 2. Reject a partial solution immediately when a duplicate distance appears.
 3. Use a lower‐bound heuristic: if even by spacing the remaining marks 1 apart the current tentative length cannot be met, prune.
-4. Apply symmetry-breaking: the second mark is limited to ≤ L/2, eliminating mirrored solutions.
+4. Apply symmetry-breaking: the second mark is limited to ≤ L/2, eliminating mirrored solutions (`-to` and CUDA use the stronger middle-mark rule, see `-to` below).
 5. Parallelisation
    - `-mp` – parallelizes over an ordered candidate list of pairs (second, third) using OpenMP `parallel for` with `schedule(dynamic, 16)`. If a LUT exists for `n`, the pairs are sorted by proximity to the LUT pair `(ref->pos[1], ref->pos[2])`, so promising candidates are checked first. Early exit via a shared flag.
    - `-mpa` – option A: OpenMP harness in C (candidate list + LUT ordering + taskloop), but the actual DFS/backtracking logic runs in NASM (`dfs_asm`).
@@ -357,7 +361,12 @@ The standard DFS solver places marks left-to-right and only discovers whether `p
    - **Distance to the fixed endpoint**: `L - next` (this is the key optimization)
    - All distances to previously placed marks
 3. **Pruning**: Branches are rejected as soon as *any* distance collides — including the endpoint distance. This prunes the tree much earlier than the standard solver, which only validates the endpoint constraint at the very bottom.
-4. **Symmetry breaking**: The first inner mark is limited to `≤ L/2`.
+4. **Symmetry breaking**: Of two mirror images only the one whose middle mark lies in the left half is searched (`pos[h] ≤ (L-1)/2` with `h = (n-1)/2`; for even `n` also `pos[h] + pos[h+1] < L`). Earlier marks must leave room for the marks up to `h`, so this cuts at the very first levels.
+5. **Lower bounds**: The rest segment `[y, L]` with `m` marks is at least `OGR(m)` long, at least the sum of the `m-1` smallest unused distances, and at least the entry of the **choose table** `data/choose16.bin`: the exact minimum length of an `m`-mark ruler (`m ≤ 11`) that avoids the already used distances among 1..16.
+
+Without `-v` the search runs on bit masks of 2 to 10 64-bit words (`src/bits_dfs.h`), for every supported length. With `-v` the older recursive DFS is used so that it can print each step; it is much slower.
+
+`data/choose16.bin` is tracked. `make choose` regenerates it in a few seconds; without it the solvers fall back to the OGR bounds (same results, slower). `GOLOMB_NO_CHOOSE=1` disables it, `GOLOMB_CHOOSE_FILE=<path>` selects another file.
 
 **Complexity**: Worst-case exponential (exact solver), but the early endpoint pruning reduces the effective search space by 3–4× compared to the standard DFS.
 
@@ -543,7 +552,8 @@ variables) is in [`nvidia/README.md`](nvidia/README.md).
   mark updates the mask with a shift and a few ORs.
 - Exact pruning: the rest segment `[y, L]` with `m` marks is at least
   `OGR(m)` long (LUT values) and at least the sum of the `m-1` smallest
-  unused distances; mirror images are cut (first gap < last gap).
+  unused distances; a choose table (`data/choose16.bin`) sharpens the first
+  bound; mirror images are cut via the middle mark.
 - GPU and CPU share one queue: persistent GPU threads take large chunks
   from the front, OpenMP threads take single prefixes from the back with
   the same DFS.  A hit on either side stops both; every result is
@@ -552,7 +562,8 @@ variables) is in [`nvidia/README.md`](nvidia/README.md).
   same engine; the LUT ruler itself is never copied into the result.
 - Like the CPU `-b` mode, the program searches only `L` = LUT length;
   `optimal=yes` comes from the LUT.  `GOLOMB_TARGET_L=<L-1>` runs the
-  exhaustive search one below.
+  exhaustive search one below.  It excludes exactly that length; proving
+  optimality needs every shorter length to be excluded as well.
 
 ### Files
 - `nvidia/golomb_nv.cu` – host code, frontier kernels, persistent DFS kernel, hybrid scheduler.

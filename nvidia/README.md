@@ -15,7 +15,7 @@ the GPU drains the prefix list from the front, CPU OpenMP threads from the back.
 make -C nvidia
 
 # Run n=15 from the LUT length, without and with hints
-./nvidia/golomb_nv 15 -b        # ~5.7 s on a GTX 1660 Ti
+./nvidia/golomb_nv 15 -b        # ~0.5 s on a GTX 1660 Ti
 ./nvidia/golomb_nv 15 -b -H     # ~0.25 s
 
 # Or build + run via the helper script (writes nvidia/GOL_n<n>_cuda.txt)
@@ -106,9 +106,16 @@ holds `n - d` marks and `n-1-d` gaps:
   not used yet, so `L - y` is at least the sum of the `n-1-d` smallest
   distances missing from `D`.  This is the strongest cut in practice (it
   halves the GPU time for n=15).
+- **Choose table** (`data/choose16.bin`, see `include/choose.h`): the exact
+  minimum length of an `m`-mark ruler (`m <= 11`) that avoids the already
+  used distances among 1..16.  Same use as the OGR bound, but sharper.  The
+  768 KB table is resident in device memory.
 - **Mirror symmetry:** a ruler and its mirror image are equivalent; only
-  rulers whose first gap is smaller than their last gap are searched
-  (`m_{n-2} < L - m_1`, also used as `L - y >= OGR(n-d-1) + m_1 + 1`).
+  the one whose middle mark lies in the left half is searched.  With
+  `h = (n-1)/2`: `m_h <= (L-1)/2`, for even `n` also `m_h + m_{h+1} < L`
+  (equality would repeat a distance).  Marks before `h` must leave room for
+  `OGR(h-d+1)`, so the cut acts on the first levels already; the former
+  rule (first gap < last gap) only acted near the leaves.
   This cut is disabled in the `-H` lane because that lane only contains the
   subtree of one `(s, t)` pair, not both mirror images.
 
@@ -166,7 +173,7 @@ re-validated on the host before it is printed.
 - __Exact pruning__: the segment `[y, L]` holding `m` marks is at least
   `OGR(m)` long (LUT lengths for `m < n`) and at least the sum of the `m-1`
   smallest distances not used yet; the mirror cut keeps only rulers whose
-  first gap is smaller than their last gap (disabled in the `-H` lane,
+  middle mark lies in the left half (disabled in the `-H` lane,
   which does not contain both mirror images; `GOLOMB_NO_MIRROR=1` disables
   it everywhere).
 - __GPU kernel__: persistent threads pull prefixes from a device-side
@@ -233,8 +240,9 @@ Notes
   as `OGR(m)` pruning bounds (proven values).  `-H` additionally reads LUT
   positions 1 and 2; the full LUT ruler is never emitted as a result.
 - `optimal=yes` means "L equals the LUT length": like the CPU `-b` mode,
-  this program searches only that length and does not itself prove that
-  L-1 is infeasible.  `GOLOMB_TARGET_L=<L-1>` runs that proof.
+  this program searches only that length.  `GOLOMB_TARGET_L=<L-1>` excludes
+  exactly the length L-1; a proof of optimality has to exclude every
+  shorter length too, one run per length.
 
 Environment variables
 - `GOLOMB_DEBUG=1`: per-chunk launch/done logs.
@@ -243,7 +251,10 @@ Environment variables
 - `GOLOMB_GRID_PER_SM=<N>`: cap resident blocks per SM (tuning).
 - `GOLOMB_D5_MIN=<n>`: smallest n that uses the depth-5 frontier (default 14).
 - `GOLOMB_TARGET_L=<L>`: search another length (testing / proofs).
-- `GOLOMB_NO_MIRROR=1`: disable the mirror symmetry cut.
+- `GOLOMB_NO_MIRROR=1`: disable the mirror symmetry cut (the roots are still
+  limited to `s <= L/2`, so counts are not exactly doubled).
+- `GOLOMB_NO_CHOOSE=1`: ignore the choose table; `GOLOMB_CHOOSE_FILE=<path>`
+  loads another one.
 - `GOLOMB_NO_GPU_DFS=1`: CPU-only hybrid (GPU still builds the frontier).
 - `GOLOMB_NO_SIMD=1`: disable the AVX2 SIMD path in the CPU-side DFS fallback.
 - `GOLOMB_GUIDED_TARGET=<N>` (>=64): target subprefix count for the `-H`

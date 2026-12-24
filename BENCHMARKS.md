@@ -176,3 +176,42 @@ cap to match.
 Correctness re-verified for n=14 (L=127, K=4, untouched code path) and
 n=16 (L=177, K=6) to confirm the extended dispatch didn't break the
 existing `K<=8` cases.
+
+## Middle-mark symmetry, choose table, wide CPU masks (2026-12-24)
+
+Three exact changes, described in `README.md` (`-to`) and `nvidia/README.md`.
+The tables above are older runs and were not updated.  Measured with other
+jobs running on the machine (load average around 45), so times are
+approximate.
+
+Exhaustive search one below the optimum (independent of search order):
+
+| | before | after |
+|---|---:|---:|
+| CUDA n=15, L=150 | 4.0 s | 0.31-0.38 s |
+| CUDA n=16, L=176 | 62.9-67.5 s | 3.2 s |
+| CUDA n=17, L=198 | not measured | 25.5 s |
+| CPU `-to -mp` n=14, L=126 | 4.8 s | 0.44 s |
+| CPU `-to -mp` n=15, L=150 | > 600 s (stopped) | 5.2 s |
+| CPU `-to -mp` n=16, L=176 | not measured | 44 s |
+
+Time to the first ruler at the optimal length (from `out/`; depends on the
+search order, which changed too):
+
+| n | CUDA `-b` before | CUDA `-b` after | CPU `-to -mp -b` after |
+|---|---:|---:|---:|
+| 13 | - | - | 0.05 |
+| 14 | 0.37 | 0.42 | 0.23 |
+| 15 | 3.66 | 0.49 | 2.36 |
+| 16 | 0.94 | 0.96 | 1.48 |
+| 17 | 533.5 | 25.8 | - |
+| 18 | 1272.7 | 37.2 | - |
+
+Validation: the number of rulers per length equals a brute-force count
+without any pruning (n=5..10 on the CPU in `test/test_endpoint_parallel.c`),
+and CUDA, CPU-only and no-table runs agree for n=5..15.
+
+That comparison also uncovered an older CUDA bug: for L <= 159 the leaf check
+ignored a last inner gap above 63.  Such rulers only exist from
+`L >= OGR(n-2) + 65` on (n=14: L >= 150), so searches at or near the optimal
+length were never affected, only counts at much longer lengths.  Fixed.

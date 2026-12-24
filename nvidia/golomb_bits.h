@@ -20,12 +20,16 @@
  * Bound (OGR(k) = optimal length of a k-mark ruler, proven values):
  *   mark index d at y:  L - y >= OGR(n-d), since [y, L] holds n-d marks.
  *   (The prefix side y >= OGR(d+1) holds automatically for a valid prefix.)
- * Mirror symmetry (optional): first gap < last gap, i.e. pos[n-2] < L-pos[1].
+ * Choose table (see ../include/choose.h): the same bounds, sharpened by the
+ * set of distances 1..16 that are already used.
+ * Mirror symmetry (optional): the middle mark lies in the left half, see
+ * gb_mid_gap().
  */
 #ifndef GOLOMB_BITS_H
 #define GOLOMB_BITS_H
 
 #include <stdint.h>
+#include "../include/choose.h"
 
 #ifdef __CUDACC__
 #define GB_HD __host__ __device__ __forceinline__
@@ -285,14 +289,50 @@ GB_UNROLL
     return cap + 1;
 }
 
+/* Choose table: h_choose (host copy) and c_choose (__constant__ device
+ * pointer) are defined by golomb_nv.cu before this header is included.  Both
+ * always point to a full table (all zero when the data file is missing). */
+
+/* Lower bound on the length of a segment holding m marks (m < n) that uses
+ * no distance of D. */
+template <int K>
+GB_HD int gb_seg(const uint32_t (&D)[K], int n, int m, const int *ogr)
+{
+    const int o = ogr[m];
+    if (m < 2 || m > CHOOSE_MAX_M || m >= n) return o;
+    const uint32_t idx = ((uint32_t)m << CHOOSE_BITS) | ((D[0] >> 1) & ((1u << CHOOSE_BITS) - 1u));
+#ifdef __CUDA_ARCH__
+    const int v = c_choose[idx];
+#else
+    const int v = h_choose[idx];
+#endif
+    return v > o ? v : o;
+}
+
+/* Mirror symmetry via the middle mark: largest gap allowed for mark index d
+ * placed after x.  No mark can sit at L/2 (that distance would occur twice),
+ * so with h = (n-1)/2 exactly one of two mirror images has
+ *   n odd:   pos[h] <= (L-1)/2
+ *   n even:  pos[h] + pos[h+1] < L, hence also pos[h] <= (L-1)/2
+ * Marks before h leave room for the marks up to h.  This cuts at the first
+ * levels, unlike the former "first gap < last gap" rule. */
+GB_HD int gb_mid_gap(int n, int L, int d, int x, const int *ogr)
+{
+    const int h = (n - 1) / 2;
+    if (d <= h) return (L - 1) / 2 - ogr[h - d + 1] - x;
+    if (!(n & 1) && d == h + 1) return L - 1 - 2 * x;
+    return L;
+}
+
 template <int K>
 GB_HD unsigned int gb_eval_leaf_parent(const uint32_t (&D)[K], const uint32_t (&LIST)[K],
                                        const uint32_t (&MARKS)[K], const uint32_t (&F)[K],
                                        int L, int y, int ng, int hi_leaf, bool count_mode, int &ng2_out)
 {
     const int e = L - y;
-    if constexpr (K <= 5) {
-        const int h = hi_leaf > 63 ? 63 : hi_leaf;
+    /* Only the two low words of the child mask matter for short last gaps. */
+    if (hi_leaf <= 63) {
+        const int h = hi_leaf;
         uint32_t Fl0, Fl1;
         gb_shr_w01(F, ng, Fl0, Fl1);
         Fl0 |= D[0];
@@ -331,65 +371,23 @@ GB_HD unsigned int gb_eval_leaf_parent(const uint32_t (&D)[K], const uint32_t (&
             return 1u;
         }
         return (unsigned int)(gb_popc(m0) + gb_popc(m1));
-    } else {
-        if (hi_leaf <= 63) {
-            const int h = hi_leaf;
-            uint32_t Fl0, Fl1;
-            gb_shr_w01(F, ng, Fl0, Fl1);
-            Fl0 |= D[0];
-            Fl1 |= D[1];
-            const uint32_t L0 = LIST[0] | 1u, L1 = LIST[1];
-            if (ng < 32) {
-                Fl0 |= L0 << ng;
-                Fl1 |= gb_fsl(L0, L1, ng);
-            } else if (ng < 64) {
-                Fl1 |= L0 << (ng - 32);
-            }
-            const int sh = L - 2 * y;
-            if (sh >= 0) {
-                if (sh < 32) {
-                    Fl0 |= MARKS[0] << sh;
-                    Fl1 |= gb_fsl(MARKS[0], MARKS[1], sh);
-                } else if (sh < 64) {
-                    Fl1 |= MARKS[0] << (sh - 32);
-                }
-            } else {
-                uint32_t s0, s1;
-                gb_shr_w01(MARKS, -sh, s0, s1);
-                Fl0 |= s0;
-                Fl1 |= s1;
-            }
-            if ((e & 1) == 0) {
-                const int eb = e >> 1;
-                if (eb < 32) Fl0 |= 1u << eb;
-                else if (eb < 64) Fl1 |= 1u << (eb - 32);
-            }
-            const uint32_t m0 = (~Fl0 & ~1u) & (h < 32 ? (~0u >> (31 - h)) : ~0u);
-            const uint32_t m1 = (h >= 32) ? ((~Fl1) & (~0u >> (63 - h))) : 0u;
-            if (!count_mode) {
-                if (!(m0 | m1)) return 0u;
-                ng2_out = m0 ? gb_ctz(m0) : (32 + gb_ctz(m1));
-                return 1u;
-            }
-            return (unsigned int)(gb_popc(m0) + gb_popc(m1));
-        }
-        uint32_t Fl[K], Tl[K];
-        GB_UNROLL for (int i = 0; i < K; ++i) { Fl[i] = F[i]; Tl[i] = LIST[i]; }
-        Tl[0] |= 1u;
-        gb_shl(Tl, ng);
-        gb_shr(Fl, ng);
-        GB_UNROLL for (int i = 0; i < K; ++i) { Fl[i] |= D[i] | Tl[i]; Tl[i] = MARKS[i]; }
-        if (L - 2 * y >= 0) gb_shl(Tl, L - 2 * y);
-        else gb_shr(Tl, 2 * y - L);
-        GB_UNROLL for (int i = 0; i < K; ++i) Fl[i] |= Tl[i];
-        if ((e & 1) == 0) gb_set(Fl, e >> 1);
-        if (!count_mode) {
-            if (!gb_has_free1(Fl, hi_leaf)) return 0u;
-            ng2_out = gb_next_free(Fl, 1, hi_leaf);
-            return 1u;
-        }
-        return gb_count_free1(Fl, hi_leaf);
     }
+    uint32_t Fl[K], Tl[K];
+    GB_UNROLL for (int i = 0; i < K; ++i) { Fl[i] = F[i]; Tl[i] = LIST[i]; }
+    Tl[0] |= 1u;
+    gb_shl(Tl, ng);
+    gb_shr(Fl, ng);
+    GB_UNROLL for (int i = 0; i < K; ++i) { Fl[i] |= D[i] | Tl[i]; Tl[i] = MARKS[i]; }
+    if (L - 2 * y >= 0) gb_shl(Tl, L - 2 * y);
+    else gb_shr(Tl, 2 * y - L);
+    GB_UNROLL for (int i = 0; i < K; ++i) Fl[i] |= Tl[i];
+    if ((e & 1) == 0) gb_set(Fl, e >> 1);
+    if (!count_mode) {
+        if (!gb_has_free1(Fl, hi_leaf)) return 0u;
+        ng2_out = gb_next_free(Fl, 1, hi_leaf);
+        return 1u;
+    }
+    return gb_count_free1(Fl, hi_leaf);
 }
 
 template <int K>
@@ -431,8 +429,8 @@ GB_HD void gb_extract_marks(const uint32_t (&MARKS)[K], int *pos)
  * of length L, with L+1 <= 32*K.  ogr[k] must hold OGR(k) for k < n.
  * Returns 1 and fills pos[0..n-1] on success, 0 if the subtree is exhausted,
  * -1 if *flag became nonzero.  With count != nullptr every solution is
- * counted and the search continues (returns 0).  Mirror pruning keeps only
- * rulers whose first gap is smaller than their last gap. */
+ * counted and the search continues (returns 0).  Mirror pruning keeps one of
+ * each pair of mirror images (middle mark in the left half). */
 template <int K>
 GB_HD int gb_dfs(int n, int L, int depth, int *pos, const int *ogr, bool mirror,
                  volatile int *flag, long long *count)
@@ -452,26 +450,23 @@ GB_UNROLL
         const int y = pos[a];
         const int ng = y - x;
         if (ng <= 0 || y >= L || gb_test(F, ng)) return 0;
+        if (mirror && ng > gb_mid_gap(n, L, a, x, ogr)) return 0;
         gb_step(D, LIST, MARKS, F, L, y, ng);
         x = y;
     }
 
     if (depth == n - 1) {
-        const bool ok = !mirror || n < 3 || pos[1] < L - pos[n - 2];
-        if (!ok) return 0;
         pos[n - 1] = L;
         if (count) { ++*count; return 0; }
         return 1;
     }
 
-    const int s1 = pos[1];
     if (depth == n - 2) {
-        int need_leaf = ogr[2];
+        int hi_leaf = L - ogr[2] - x;
         if (mirror) {
-            const int nm = ogr[1] + s1 + 1;
-            if (need_leaf < nm) need_leaf = nm;
+            const int q = gb_mid_gap(n, L, depth, x, ogr);
+            if (q < hi_leaf) hi_leaf = q;
         }
-        const int hi_leaf = L - need_leaf - x;
         if (hi_leaf < 1) return 0;
         if (!count) {
             if (!gb_has_free1(F, hi_leaf)) return 0;
@@ -500,13 +495,16 @@ GB_UNROLL
         int ng;
         int gz = 0;
         if (g == 0) {
-            hi = L - ogr[n - d] - x;
-            if (d > 1) {
-                const int hi_z = L - (mirror ? pos[1] + 1 : 1) - x;
-                gz = gb_prev_free(F, hi_z);
-                const int hi_m = gz - ogr[n - 1 - d];
-                if (hi_m < hi) hi = hi_m;
+            hi = L - gb_seg(D, n, n - d, ogr) - x;
+            gz = gb_prev_free(F, L - 1 - x); /* largest legal last inner mark */
+            const int hi_m = gz - gb_seg(D, n, n - 1 - d, ogr);
+            if (hi_m < hi) hi = hi_m;
+            if (mirror) {
+                const int q = gb_mid_gap(n, L, d, x, ogr);
+                if (q < hi) hi = q;
             }
+            /* [x, L] itself; its span L-x is in D, so skip it if in the mask */
+            if (L - x > CHOOSE_BITS && L - x < gb_seg(D, n, n - d + 1, ogr)) hi = 0;
             ng = (lo <= hi) ? gb_next_free(F, lo, hi) : -1;
             if (use_free && ng >= 0) {
                 const int sf = gb_sum_free(D, n - 1 - d, L - x - ng);
@@ -601,14 +599,13 @@ GB_HD int gb_dfs_reg(int n, int L, int s, int t, int u, int v, int w,
             const int y = m_init[a];
             const int ng = y - x;
             if (ng <= 0 || y >= L || gb_test(F, ng)) return 0;
+            if (mirror && ng > gb_mid_gap(n, L, a + 1, x, ogr)) return 0;
             gb_step(D, LIST, MARKS, F, L, y, ng);
             x = y;
         }
     }
-    const int s1 = s;
 
     if (depth == n - 1) {
-        if (mirror && !(s1 < L - x)) return 0;
         if (count) { gb_count_add(count, 1u); return 0; }
         if (result && winner) {
 #ifdef __CUDA_ARCH__
@@ -623,12 +620,11 @@ GB_HD int gb_dfs_reg(int n, int L, int s, int t, int u, int v, int w,
     }
 
     if (depth == n - 2) {
-        int need_leaf = ogr[2];
+        int hi_leaf = L - ogr[2] - x;
         if (mirror) {
-            const int nm = ogr[1] + s1 + 1;
-            if (need_leaf < nm) need_leaf = nm;
+            const int q = gb_mid_gap(n, L, depth, x, ogr);
+            if (q < hi_leaf) hi_leaf = q;
         }
-        const int hi_leaf = L - need_leaf - x;
         if (hi_leaf < 1) return 0;
         if (!count) {
             if (!gb_has_free1(F, hi_leaf)) return 0;
@@ -669,11 +665,16 @@ GB_HD int gb_dfs_reg(int n, int L, int s, int t, int u, int v, int w,
         int ng;
         int gz = 0;
         if (g == 0) {
-            hi = L - ogr[n - d] - x;
-            const int hi_z = L - (mirror ? s1 + 1 : 1) - x;
-            gz = gb_prev_free(F, hi_z);
-            const int hi_m = gz - ogr[n - 1 - d];
+            hi = L - gb_seg(D, n, n - d, ogr) - x;
+            gz = gb_prev_free(F, L - 1 - x); /* largest legal last inner mark */
+            const int hi_m = gz - gb_seg(D, n, n - 1 - d, ogr);
             if (hi_m < hi) hi = hi_m;
+            if (mirror) {
+                const int q = gb_mid_gap(n, L, d, x, ogr);
+                if (q < hi) hi = q;
+            }
+            /* [x, L] itself; its span L-x is in D, so skip it if in the mask */
+            if (L - x > CHOOSE_BITS && L - x < gb_seg(D, n, n - d + 1, ogr)) hi = 0;
             ng = (lo <= hi) ? gb_next_free(F, lo, hi) : -1;
 #ifndef GB_REG_NO_FREE_BOUND
             if (ng >= 0) {

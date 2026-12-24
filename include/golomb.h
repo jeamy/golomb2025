@@ -52,6 +52,9 @@ bool solve_golomb_traditional_opt(int n, int target_length, ruler_t *out, bool v
  * deliberately does not use LUT positions; target_length is its only input
  * from a possible LUT caller. */
 bool solve_golomb_traditional_opt_mt(int n, int target_length, ruler_t *out, bool verbose);
+/* Number of n-mark rulers of exactly this length, mirror images counted once
+ * (n >= 5; -1 on invalid arguments).  Used to validate the exact pruning. */
+long long count_golomb_traditional_opt(int n, int target_length);
 /* Continue an endpoint-aware search from an already valid partial ruler. */
 bool dfs_endpoint_from_state(int depth, int n, int target_length,
                              int *pos, uint64_t *dist_bs, bool verbose);

@@ -12,7 +12,8 @@ SOLVER_SRC := \
 	$(SRCDIR)/lut.c \
 	$(SRCDIR)/solver_physics.c \
 	$(SRCDIR)/solver_evolution.c \
-	$(SRCDIR)/solver_traditional_opt.c
+	$(SRCDIR)/solver_traditional_opt.c \
+	$(SRCDIR)/choose.c
 
 TESTS := \
 	benchmark_algorithms_9_12 \

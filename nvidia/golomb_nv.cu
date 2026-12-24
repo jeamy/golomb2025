@@ -18,7 +18,10 @@
 
 extern "C" {
 #include "../include/golomb.h"
+#include "../include/choose.h"
 }
+__constant__ const uint8_t *c_choose;
+const uint8_t *h_choose = nullptr;
 #include "golomb_bits.h"
 
 /* OGR(k) for k < n, taken from the LUT (proven optimal lengths).  Used as
@@ -62,8 +65,9 @@ static void init_ogr_table(int n)
  *
  * Pruning (all exact, see golomb_bits.h): the segment [y, L] holding m
  * marks is at least OGR(m) long (LUT values for m < n) and at least the sum
- * of the m-1 smallest unused distances; the mirror cut keeps only rulers
- * whose first gap is smaller than their last gap.
+ * of the m-1 smallest unused distances; the choose table sharpens the first
+ * bound by the used distances 1..16; the mirror cut keeps only rulers whose
+ * middle mark lies in the left half.
  *
  * Note: -b searches only L = LUT length.  "optimal=yes" in the log comes
  * from the LUT; this program does not prove that L-1 is infeasible (use
@@ -211,12 +215,8 @@ __global__ void frontier_kernel(int n, int L, int mirror, const Cand *cands, int
     const int t = cands[i].t;
     if (s <= 0 || t <= s || t >= L || t - s == s) return;
 
-    int need_t = c_ogr[n - 2];
-    if (mirror) {
-        const int nm = c_ogr[n - 3] + s + 1;
-        if (need_t < nm) need_t = nm;
-    }
-    if (L - t < need_t) return;
+    if (L - t < c_ogr[n - 2]) return;
+    if (mirror && (s > gb_mid_gap(n, L, 1, 0, c_ogr) || t - s > gb_mid_gap(n, L, 2, s, c_ogr))) return;
 
     uint32_t D[K], LIST[K], MARKS[K], F[K];
     GB_UNROLL for (int w = 0; w < K; ++w) { D[w] = 0u; LIST[w] = 0u; MARKS[w] = 0u; F[w] = 0u; }
@@ -230,9 +230,13 @@ __global__ void frontier_kernel(int n, int L, int mirror, const Cand *cands, int
     gb_step(D, LIST, MARKS, F, L, t, t - s);
 
     int hi_u = L - c_ogr[n - 3] - t;
-    const int gz_t = gb_prev_free(F, L - (mirror ? s + 1 : 1) - t);
+    const int gz_t = gb_prev_free(F, L - 1 - t);
     const int hi_um = gz_t - c_ogr[n - 4];
     if (hi_um < hi_u) hi_u = hi_um;
+    if (mirror) {
+        const int q = gb_mid_gap(n, L, 3, t, c_ogr);
+        if (q < hi_u) hi_u = q;
+    }
     int ng_u = (1 <= hi_u) ? gb_next_free(F, 1, hi_u) : -1;
     if (ng_u >= 0 && n > 4) {
         const int sf = gb_sum_free(D, n - 4, L - t - ng_u);
@@ -248,9 +252,13 @@ __global__ void frontier_kernel(int n, int L, int mirror, const Cand *cands, int
         int score = 0;
         if (n >= 6) {
             int hi_v = L - c_ogr[n - 4] - u;
-            const int gz_u = gb_prev_free(Fu, L - (mirror ? s + 1 : 1) - u);
+            const int gz_u = gb_prev_free(Fu, L - 1 - u);
             const int hi_vm = gz_u - c_ogr[n - 5];
             if (hi_vm < hi_v) hi_v = hi_vm;
+            if (mirror) {
+                const int q = gb_mid_gap(n, L, 4, u, c_ogr);
+                if (q < hi_v) hi_v = q;
+            }
             int ng_v = (1 <= hi_v) ? gb_next_free(Fu, 1, hi_v) : -1;
             if (ng_v >= 0) {
                 const int sfv = gb_sum_free(Du, n - 5, L - u - ng_v);
@@ -294,9 +302,13 @@ __global__ void expand_kernel(int n, int L, int mirror,
     gb_step(D, LIST, MARKS, F, L, u, u - t);
 
     int hi_v = L - c_ogr[n - 4] - u;
-    const int gz_u = gb_prev_free(F, L - (mirror ? s + 1 : 1) - u);
+    const int gz_u = gb_prev_free(F, L - 1 - u);
     const int hi_vm = gz_u - c_ogr[n - 5];
-    if (hi_vm < hi_v) hi_v = hi_v < hi_vm ? hi_v : hi_vm;
+    if (hi_vm < hi_v) hi_v = hi_vm;
+    if (mirror) {
+        const int q = gb_mid_gap(n, L, 4, u, c_ogr);
+        if (q < hi_v) hi_v = q;
+    }
     int ng_v = (1 <= hi_v) ? gb_next_free(F, 1, hi_v) : -1;
     if (ng_v >= 0) {
         const int sfv = gb_sum_free(D, n - 5, L - u - ng_v);
@@ -313,9 +325,13 @@ __global__ void expand_kernel(int n, int L, int mirror,
             gb_step(Dv, LISTv, MARKSv, Fv, L, v, ng_v);
             const int hi_w_base = L - c_ogr[n - 5] - v;
             int hi_w = hi_w_base;
-            const int gz_v = gb_prev_free(Fv, L - (mirror ? s + 1 : 1) - v);
+            const int gz_v = gb_prev_free(Fv, L - 1 - v);
             const int hi_wm = gz_v - c_ogr[n - 6];
             if (hi_wm < hi_w) hi_w = hi_wm;
+            if (mirror) {
+                const int q = gb_mid_gap(n, L, 5, v, c_ogr);
+                if (q < hi_w) hi_w = q;
+            }
             int ng_w = (1 <= hi_w) ? gb_next_free(Fv, 1, hi_w) : -1;
             if (ng_w >= 0) {
                 const int sfw = gb_sum_free(Dv, n - 6, L - v - ng_w);
@@ -1327,7 +1343,7 @@ static bool cpu_prefix_dfs_queue(int n, int L, const FrontierPrefix *list, Prefi
 }
 
 /* Hybrid search over a sorted prefix list.  mirror=true enables the
- * first-gap < last-gap symmetry cut; it is only valid when the list covers
+ * middle-mark symmetry cut; it is only valid when the list covers
  * both mirror images (the full frontier), not for the guided (s0,t0) lane. */
 static bool run_hybrid_prefix_search(int n, int L, const std::vector<FrontierPrefix> &list, bool mirror,
                                      volatile int *vflag, ruler_t *res, bool verbose)
@@ -1561,6 +1577,7 @@ int main(int argc, char **argv)
         }
     }
     init_ogr_table(n);
+    h_choose = choose_table();
     const bool use_mirror = getenv("GOLOMB_NO_MIRROR") == NULL;
 
     // Start time and heartbeat
@@ -1634,6 +1651,14 @@ int main(int argc, char **argv)
         fprintf(stderr, "[CUDA] Using device %d: %s\n", dev, prop.name);
         if (!cuda_check(cudaMemcpyToSymbol(c_ogr, h_ogr, sizeof(h_ogr)), "cudaMemcpyToSymbol(ogr)"))
             device_count = 0;
+        {
+            /* resident for the whole run; the kernels read it via c_choose */
+            uint8_t *d_choose = nullptr;
+            if (!cuda_check(cudaMalloc(&d_choose, CHOOSE_BYTES), "cudaMalloc(choose table)") ||
+                !cuda_check(cudaMemcpy(d_choose, h_choose, CHOOSE_BYTES, cudaMemcpyHostToDevice), "cudaMemcpy(choose table)") ||
+                !cuda_check(cudaMemcpyToSymbol(c_choose, &d_choose, sizeof(d_choose)), "cudaMemcpyToSymbol(choose)"))
+                device_count = 0;
+        }
         init_bits_grid();
     } else {
         fprintf(stderr, "[CUDA] No CUDA device found – running CPU-only prefilter.\n");
@@ -1917,6 +1942,11 @@ checkpoint_update:
         if (!validate_ruler(&res_local)) {
             fprintf(stderr, "Internal error: found ruler failed validation at L=%d.\n", target_length);
             return 4;
+        }
+        /* Of the two mirror images, report the one whose first gap is smaller. */
+        if (n > 2 && res_local.pos[1] > res_local.length - res_local.pos[n - 2]) {
+            const ruler_t m0 = res_local;
+            for (int i = 0; i < n; ++i) res_local.pos[i] = m0.length - m0.pos[n - 1 - i];
         }
         // Print in the same format as the C variant:
         // length=..\nmarks=..\npositions=..\ndistances=..\nmissing=..
