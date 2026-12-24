@@ -252,6 +252,7 @@ binary measured alternately under the same load (load average about 16):
 | n=16 | 27.3 s | 12.0 s |
 | n=17 | 168.6 s | 64.4 s |
 | n=18 | 285.4 s | 135.8 s |
+| n=19 | not measured | 2218.7 s (36:59, lengths 217..245) |
 
 The "before" proofs ran under a higher load, so the first table is the fair
 comparison.  Ruler counts of both binaries agree for 33 combinations of n=5..17
