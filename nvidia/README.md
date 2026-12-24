@@ -19,7 +19,7 @@ make -C nvidia
 ./nvidia/golomb_nv 15 -b -H     # ~0.25 s
 
 # Prove that the length is optimal, resumable
-./nvidia/golomb_nv 17 -prove -f proof17.txt     # ~3 min
+./nvidia/golomb_nv 17 -prove -f proof17.txt     # ~1 min
 
 # Or build + run via the helper script (writes nvidia/GOL_n<n>_cuda.txt)
 ./nvidia/build_cuda_nv.sh 15 -b
@@ -127,11 +127,23 @@ for the next mark is `[cursor+1, L - bound - x]`.
 
 ### Mapping to the GPU
 
+- The standard kernel is `narrow_dfs_kernel` (`golomb_narrow.h`).  The older
+  `dfs_bits_kernel` / `gb_dfs_reg` remains for rest segments above 255 and
+  for unusual combinations of `n` and `L`; `GOLOMB_NO_NARROW=1` forces it.
+- **Narrow masks:** after the mark `x` only gaps up to `R = L - x` can occur
+  between future marks, so `D` and `F` need `R+1` bits, not `L+1`.  For n=17
+  most of the work then fits 5 instead of 7 words, which also frees registers
+  for a second block per SM.  The frontier is sorted by this width first.
+  `MARKS` is not stored: `E` is `LIST` bit-reversed.  `LIST` itself keeps the
+  full width, because backtracking shifts old marks back in.
+- **Flat loop:** fetching a prefix, one leaf test, one push and one pop are
+  each a single iteration of the same loop.  With nested loops the 32 threads
+  of a warp waited for the longest subtree among them.
 - One thread completes one prefix.  Threads are **persistent**: each thread
   takes the next prefix from a device-side atomic counter until the chunk
   is empty, so one heavy subtree only occupies its own thread.
 - The per-level `F` masks and gaps live in a **register shift-stack**
-  (`gb_dfs_reg<K, LV>`, `LV` levels, statically indexed).  A dynamically
+  (`LV` levels, statically indexed).  A dynamically
   indexed stack in local memory did not fit L1 at full occupancy.
 - Single-bit helpers use arithmetic per-word masks, because nvcc turns the
   obvious `if ((b >> 5) == i) a[i] |= m` loop into a dynamic array index,
@@ -255,6 +267,7 @@ Environment variables
 - `GOLOMB_TARGET_L=<L>`: search another length (testing / proofs).
 - `GOLOMB_NO_MIRROR=1`: disable the mirror symmetry cut (the roots are still
   limited to `s <= L/2`, so counts are not exactly doubled).
+- `GOLOMB_NO_NARROW=1`: use the older full-width kernel (for comparison).
 - `GOLOMB_NO_CHOOSE=1`: ignore the choose table; `GOLOMB_CHOOSE_FILE=<path>`
   loads another one.
 - `GOLOMB_NO_GPU_DFS=1`: CPU-only hybrid (GPU still builds the frontier).

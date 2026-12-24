@@ -49,7 +49,7 @@ host_prove.o: ../src/prove.c ../include/prove.h ../include/golomb.h
 host_choose.o: ../src/choose.c ../include/choose.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-%.o: %.cu golomb_bits.h ../include/golomb.h ../include/choose.h ../include/prove.h
+%.o: %.cu golomb_bits.h golomb_narrow.h ../include/golomb.h ../include/choose.h ../include/prove.h
 	$(NVCC) $(NVFLAGS) -c -o $@ $<
 
 $(BIN): $(BIN_DIR) $(OBJS_HOST) $(OBJS_CUDA)

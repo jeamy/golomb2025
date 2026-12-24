@@ -160,6 +160,11 @@ static __host__ __device__ inline int prefix_depth(const FrontierPrefix &p)
     return 4;
 }
 
+static inline int prefix_last(const FrontierPrefix &p)
+{
+    return p.w > 0 ? p.w : p.v > 0 ? p.v : p.u;
+}
+
 /* Rebuild pos[] and the distance bitset of a prefix (marks + fixed L).
  * Returns false if the prefix is not a valid partial ruler. */
 static bool build_prefix_state(const FrontierPrefix &p, int n, int L, int *pos, uint64_t *bs)
@@ -669,7 +674,7 @@ frontier_dfs_kernel_w(int n, int L, const FrontierPrefix *__restrict__ list, lon
     }
 }
 
-/* Persistent bit-parallel kernel (L <= 255): every thread pulls prefixes
+/* Persistent bit-parallel kernel (general fallback, see golomb_narrow.h for the standard kernel): every thread pulls prefixes
  * from a device-side counter until the chunk is drained, so a slow subtree
  * only blocks its own thread, not a whole launch.  The DFS polls `stop` in
  * device memory (an L2 hit); polling the host-mapped flag from ~24k threads
@@ -700,13 +705,15 @@ dfs_bits_kernel(int n, int L, const FrontierPrefix *__restrict__ list, long long
     }
 }
 
+#include "golomb_narrow.h"
+
 static int bits_words(int L) { return (L + 1 + 31) / 32; }
 
 static bool bits_supported(int n, int L)
 {
     /* the kernel register stack holds up to 16 levels below a depth-4 prefix.
      * Word count K (bits_words(L)) must stay within what
-     * launch_bits_dfs_lv's switch instantiates below (K <= 19, i.e.
+     * launch_general instantiates below (K <= 19, i.e.
      * L <= 600, matching MAX_LEN_BITSET on the CPU side). */
     return L <= 600 && n - 1 - 4 <= GB_MAX_LEVELS && n - 3 - 4 <= 16;
 }
@@ -714,70 +721,108 @@ static bool bits_supported(int n, int L)
 static int g_sms = 0;       /* device SM count */
 static int g_bits_grid = 0; /* persistent grid size (blocks), set at startup */
 
-template <int K, int LV>
-static void launch_bits_dfs_klv(int n, int L, long long need, const FrontierPrefix *d_list, long long cnt,
-                                unsigned long long *d_next, int mirror, volatile int *d_stop,
-                                volatile int *flag, int *d_result, int *d_winner,
-                                unsigned long long *d_count, cudaStream_t stream)
+/* Arguments every DFS kernel takes. */
+struct DfsArgs {
+    int n, L;
+    const FrontierPrefix *d_list;
+    long long cnt;
+    unsigned long long *d_next;
+    int mirror;
+    volatile int *d_stop, *flag;
+    int *d_result, *d_winner;
+    unsigned long long *d_count;
+    cudaStream_t stream;
+};
+
+/* One block per 256 threads, as many as stay resident (at most one thread
+ * per prefix). */
+template <typename Kernel>
+static void launch_persistent(Kernel kernel, const DfsArgs &a)
 {
     int blocks = g_bits_grid > 0 ? g_bits_grid : 24;
-    if (g_sms > 0) {
-        int per_sm = 0;
-        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, dfs_bits_kernel<K, LV>, 256, 0) == cudaSuccess && per_sm > 0) {
-            if (per_sm < 2) per_sm = 2; /* keep 2 waves per stream so stream tail-overlap fills SMs */
-            const char *env_g = getenv("GOLOMB_GRID_PER_SM");
-            if (env_g && *env_g && atoi(env_g) > 0 && atoi(env_g) < per_sm) per_sm = atoi(env_g);
-            blocks = g_sms * per_sm;
-        }
+    int per_sm = 0;
+    if (g_sms > 0 && cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, 256, 0) == cudaSuccess && per_sm > 0) {
+        const char *env_g = getenv("GOLOMB_GRID_PER_SM");
+        if (env_g && *env_g && atoi(env_g) > 0 && atoi(env_g) < per_sm) per_sm = atoi(env_g);
+        blocks = g_sms * per_sm;
     }
+    const long long need = (a.cnt + 255) / 256;
     if (need < blocks) blocks = (int)need;
     if (blocks < 1) blocks = 1;
-    dfs_bits_kernel<K, LV><<<blocks, 256, 0, stream>>>(n, L, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count);
+    kernel<<<blocks, 256, 0, a.stream>>>(a.n, a.L, a.d_list, a.cnt, a.d_next, a.mirror, a.d_stop, a.flag,
+                                         a.d_result, a.d_winner, a.d_count);
+}
+
+/* KL = words of L, K = words of the widest rest segment (never below KL-2 to
+ * limit the number of instantiations). */
+template <int KL, int LV>
+static void launch_narrow_k(const DfsArgs &a, int k)
+{
+    if (k <= KL - 2) launch_persistent(narrow_dfs_kernel<KL, KL - 2, LV>, a);
+    else if (k == KL - 1) launch_persistent(narrow_dfs_kernel<KL, KL - 1, LV>, a);
+    else if constexpr (KL <= 8) launch_persistent(narrow_dfs_kernel<KL, KL, LV>, a);
+}
+
+/* Only the stack depths that occur for realistic n at each length are
+ * instantiated.  False: use the general kernel. */
+static bool launch_narrow(const DfsArgs &a, int max_rest, int lv)
+{
+    const int k = bits_words(max_rest);
+    if (max_rest > 255) return false;
+    switch (bits_words(a.L)) {
+        case 1: case 2: case 3: case 4:
+            if (lv <= 7) { launch_narrow_k<4, 7>(a, k); return true; }
+            return false;
+        case 5:
+            if (lv <= 7) { launch_narrow_k<5, 7>(a, k); return true; }
+            if (lv <= 8) { launch_narrow_k<5, 8>(a, k); return true; }
+            return false;
+        case 6:
+            if (lv <= 8) { launch_narrow_k<6, 8>(a, k); return true; }
+            if (lv <= 9) { launch_narrow_k<6, 9>(a, k); return true; }
+            return false;
+        case 7:
+            if (lv <= 9) { launch_narrow_k<7, 9>(a, k); return true; }
+            if (lv <= 10) { launch_narrow_k<7, 10>(a, k); return true; }
+            return false;
+        case 8:
+            if (lv <= 11) { launch_narrow_k<8, 11>(a, k); return true; }
+            if (lv <= 12) { launch_narrow_k<8, 12>(a, k); return true; }
+            return false;
+        case 9:
+            if (lv <= 12) { launch_narrow_k<9, 12>(a, k); return true; }
+            return false;
+        default: return false;
+    }
 }
 
 template <int LV>
-static void launch_bits_dfs_lv(int n, int L, long long need, const FrontierPrefix *d_list, long long cnt,
-                               unsigned long long *d_next, int mirror, volatile int *d_stop,
-                               volatile int *flag, int *d_result, int *d_winner,
-                               unsigned long long *d_count, cudaStream_t stream)
+static void launch_general(const DfsArgs &a)
 {
-    switch (bits_words(L)) {
-        case 1: case 2: launch_bits_dfs_klv<2, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
-        case 3: launch_bits_dfs_klv<3, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
-        case 4: launch_bits_dfs_klv<4, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
-        case 5: launch_bits_dfs_klv<5, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
-        case 6: launch_bits_dfs_klv<6, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
-        case 7: launch_bits_dfs_klv<7, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
-        case 8: launch_bits_dfs_klv<8, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
-        case 9: launch_bits_dfs_klv<9, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
-        case 10: launch_bits_dfs_klv<10, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
-        case 11: launch_bits_dfs_klv<11, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
-        case 12: launch_bits_dfs_klv<12, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
-        case 13: launch_bits_dfs_klv<13, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
-        case 14: launch_bits_dfs_klv<14, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
-        case 15: launch_bits_dfs_klv<15, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
-        case 16: launch_bits_dfs_klv<16, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
-        case 17: launch_bits_dfs_klv<17, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
-        case 18: launch_bits_dfs_klv<18, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
-        default: launch_bits_dfs_klv<19, LV>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream); break;
-    }
+    const int k = bits_words(a.L);
+    if (k <= 8) launch_persistent(dfs_bits_kernel<8, LV>, a);
+    else if (k <= 9) launch_persistent(dfs_bits_kernel<9, LV>, a);
+    else if (k <= 11) launch_persistent(dfs_bits_kernel<11, LV>, a);
+    else if (k <= 12) launch_persistent(dfs_bits_kernel<12, LV>, a);
+    else if (k <= 14) launch_persistent(dfs_bits_kernel<14, LV>, a);
+    else if (k <= 16) launch_persistent(dfs_bits_kernel<16, LV>, a);
+    else launch_persistent(dfs_bits_kernel<19, LV>, a);
 }
 
-/* lv_need = deepest register stack any prefix of the list requires
- * (n-3-min_depth); the shallowest fitting instantiation is used. */
-static void launch_bits_dfs(int n, int L, int lv_need, const FrontierPrefix *d_list, long long cnt,
-                            unsigned long long *d_next, int mirror, volatile int *d_stop,
-                            volatile int *flag, int *d_result, int *d_winner,
-                            unsigned long long *d_count, cudaStream_t stream)
+/* `host` is the host copy of the chunk; it selects the kernel. */
+static void launch_bits_dfs(const DfsArgs &a, const FrontierPrefix *host)
 {
-    const int threads = 256;
-    long long need = (cnt + threads - 1) / threads;
-    if (lv_need <= 6) launch_bits_dfs_lv<6>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream);
-    else if (lv_need <= 7) launch_bits_dfs_lv<7>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream);
-    else if (lv_need <= 8) launch_bits_dfs_lv<8>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream);
-    else if (lv_need <= 11) launch_bits_dfs_lv<11>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream);
-    else if (lv_need <= 12) launch_bits_dfs_lv<12>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream);
-    else launch_bits_dfs_lv<16>(n, L, need, d_list, cnt, d_next, mirror, d_stop, flag, d_result, d_winner, d_count, stream);
+    int min_depth = 6, max_depth = 4, min_x = a.L;
+    for (long long i = 0; i < a.cnt; ++i) {
+        const int dp = prefix_depth(host[i]), x = prefix_last(host[i]);
+        if (dp < min_depth) min_depth = dp;
+        if (dp > max_depth) max_depth = dp;
+        if (x < min_x) min_x = x;
+    }
+    const int lv = a.n - 3 - min_depth;
+    if (max_depth <= a.n - 3 && getenv("GOLOMB_NO_NARROW") == NULL && launch_narrow(a, a.L - min_x, lv)) return;
+    if (lv <= 12) launch_general<12>(a);
+    else launch_general<16>(a);
 }
 
 static void init_bits_grid(void)
@@ -788,7 +833,7 @@ static void init_bits_grid(void)
     if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0) != cudaSuccess || sms < 1) return;
     g_sms = sms;
     int per_sm = 0;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, dfs_bits_kernel<5, 7>, 256, 0) != cudaSuccess || per_sm < 1)
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, narrow_dfs_kernel<6, 5, 8>, 256, 0) != cudaSuccess || per_sm < 1)
         per_sm = 2;
     const char *env_g = getenv("GOLOMB_GRID_PER_SM");
     if (env_g && *env_g && atoi(env_g) > 0 && atoi(env_g) < per_sm) per_sm = atoi(env_g);
@@ -797,8 +842,7 @@ static void init_bits_grid(void)
 }
 
 /* Host counterpart: the same bit-parallel DFS for the CPU threads.
- * Must cover the same K range as launch_bits_dfs_lv's switch above --
- * both are gated by the same bits_supported(), so a prefix routed here
+ * Must cover the same L range as launch_bits_dfs above -- both are gated by the same bits_supported(), so a prefix routed here
  * always needs K <= 19 too. */
 static int cpu_bits_dfs(int n, int L, int depth, int *pos, bool mirror, volatile int *flag,
                         long long *count = nullptr)
@@ -1010,7 +1054,10 @@ static bool build_frontier(int n, int L, bool mirror, const std::vector<Cand> &c
     }
     if (success && !frontier.empty()) {
         std::stable_sort(frontier.begin(), frontier.end(),
-                         [](const FrontierPrefix &a, const FrontierPrefix &b) {
+                         [L](const FrontierPrefix &a, const FrontierPrefix &b) {
+            /* widest rest segments first: chunks then share one mask width */
+            const int ka = bits_words(L - prefix_last(a)), kb = bits_words(L - prefix_last(b));
+            if (ka != kb) return ka > kb;
             if (a.score != b.score) return a.score > b.score;
             if (a.s != b.s) return a.s < b.s;
             if (a.t != b.t) return a.t < b.t;
@@ -1174,7 +1221,6 @@ struct GpuDfsJob {
     int n;
     int L;
     int mirror;
-    int lv_need;                 /* n - 2 - (shallowest prefix depth) */
     const FrontierPrefix *list;  /* host array */
     PrefixQueue *queue;
     volatile int *flag;          /* shared found flag (host-mapped) */
@@ -1257,8 +1303,11 @@ static void *gpu_dfs_worker(void *arg)
                                                    cudaMemcpyHostToDevice, stream[idx]), "cudaMemcpy(dfs chunk H2D)");
         if (launched && bits) {
             launched = cuda_check(cudaMemsetAsync(d_next + idx, 0, sizeof(unsigned long long), stream[idx]), "cudaMemset(dfs cursor)");
-            if (launched) launch_bits_dfs(job->n, job->L, job->lv_need, d_list[idx], cnt, d_next + idx, job->mirror,
-                                          d_stop, job->flag, d_result, d_winner, d_count, stream[idx]);
+            if (launched) {
+                const DfsArgs a = {job->n, job->L, d_list[idx], cnt, d_next + idx, job->mirror, d_stop, job->flag,
+                                   d_result, d_winner, d_count, stream[idx]};
+                launch_bits_dfs(a, job->list + base);
+            }
         } else if (launched && g_count_mode) {
             launched = false; /* legacy kernel cannot count: CPU completes the chunk */
         } else if (launched) {
@@ -1361,14 +1410,6 @@ static bool run_hybrid_prefix_search(int n, int L, const std::vector<FrontierPre
     q.back = F;
     GpuDfsJob job{};
     job.n = n; job.L = L; job.mirror = mirror ? 1 : 0;
-    {
-        int min_depth = 6;
-        for (const FrontierPrefix &p : list) {
-            const int dp = prefix_depth(p);
-            if (dp < min_depth) min_depth = dp;
-        }
-        job.lv_need = std::max(1, n - 3 - min_depth);
-    }
     job.list = list.data();
     job.queue = &q;
     job.flag = vflag;

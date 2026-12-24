@@ -578,6 +578,7 @@ variables) is in [`nvidia/README.md`](nvidia/README.md).
 ### Files
 - `nvidia/golomb_nv.cu` – host code, frontier kernels, persistent DFS kernel, hybrid scheduler.
 - `nvidia/golomb_bits.h` – bit-parallel DFS shared by GPU and CPU.
+- `nvidia/golomb_narrow.h` – the standard GPU kernel (narrow masks, flat loop).
 - `nvidia/Makefile` – nvcc build rules (sm_75 SASS + PTX fallback).
 - `nvidia/build_cuda_nv.sh` – build + run helper (CUDA 13.0, gcc-15 by default).
 - `nvidia/build_cuda_12.9nv.sh` – older, consistent CUDA 12.9 + GCC 13.4 toolchain.

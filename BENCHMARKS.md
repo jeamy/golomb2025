@@ -219,8 +219,9 @@ length were never affected, only counts at much longer lengths.  Fixed.
 ## Optimality proofs (`-prove`, 2026-12-24)
 
 Every length from `OGR(n-1)+1` to the optimum minus one is excluded; the LUT
-entry of `n` is not used, the lengths for fewer marks are.  Seconds from
-`out/GOL_n*_prove.txt`, machine under load (load average 30-45).
+entry of `n` is not used, the lengths for fewer marks are.  Seconds at
+the time of the commit, machine under load (load average 30-45).  The CUDA
+times were improved since, see the next section.
 
 | n | excluded lengths | CPU (`-prove`) | CUDA (`-prove`) |
 |---|---|---:|---:|
@@ -230,3 +231,33 @@ entry of `n` is not used, the lengths for fewer marks are.  Seconds from
 | 16 | 152..176 | - | 27.3 |
 | 17 | 178..198 | - | 168.6 |
 | 18 | 200..215 | - | 285.4 |
+
+## Narrow GPU kernel (2026-12-24)
+
+`nvidia/golomb_narrow.h`: masks sized by the rest segment instead of `L`, one
+flat loop per thread, no free-distance sum, one table lookup less.  Old and new
+binary measured alternately under the same load (load average about 16):
+
+| exhaustive | before | after | factor |
+|---|---:|---:|---:|
+| n=15, L=150 | 0.27-0.30 s | 0.13 s | 2.2 |
+| n=16, L=176 | 2.8 s | 1.3 s | 2.1 |
+| n=17, L=198 | 22.0 s | 8.4 s | 2.6 |
+| n=18, L=215 | 36.5 s | 19.3 s | 1.9 |
+
+| `-prove` | before | after (`out/GOL_n*_nv_prove.txt`) |
+|---|---:|---:|
+| n=14 | 1.1 s | 0.7 s |
+| n=15 | 3.6 s | 2.1 s |
+| n=16 | 27.3 s | 12.0 s |
+| n=17 | 168.6 s | 64.4 s |
+| n=18 | 285.4 s | 135.8 s |
+
+The "before" proofs ran under a higher load, so the first table is the fair
+comparison.  Ruler counts of both binaries agree for 33 combinations of n=5..17
+and L.  Tuning the chunk size gains nothing: the GPU does nearly all the work,
+the many prefixes taken by the CPU are the tiny ones.
+
+Tried and dropped: per-level stack in local memory (2x slower) or shared memory
+(limits the thread count), several leaf tests per iteration, 8-word `LIST` for
+all lengths.
